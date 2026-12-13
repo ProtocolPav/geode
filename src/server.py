@@ -1,7 +1,6 @@
 import asyncio.subprocess
 import asyncio
 import platform
-import re
 from datetime import datetime
 
 import demoji
@@ -19,7 +18,7 @@ from sanic.log import logger, Colors
 from src.handlers.backup import BackupHandler
 from src.handlers.relay import RelayHandler
 from src.handlers.config import ConfigHandler
-from src.models import EventParser
+from src.parsing import default_parsers, parse_line
 
 from pyventus.events import EventLinker, AsyncIOEventEmitter
 
@@ -47,23 +46,7 @@ class BedrockServer:
 
         self.__process = None
 
-        # Player events (joins, leaves, chat) belong to Amethyst. Geode only parses lifecycle and backup lines.
-        self.parsers = [
-            # Server Events
-            EventParser('server.start', re.compile(r'^Server started', re.IGNORECASE)),
-            EventParser('server.stop', re.compile(r'^Quit correctly', re.IGNORECASE)),
-            EventParser('server.stop', re.compile(r'^Exiting program', re.IGNORECASE)),
-            EventParser('server.crash', re.compile(r'^Killed', re.IGNORECASE)),
-            EventParser('server.crash', re.compile(r'^Crash', re.IGNORECASE)),
-            EventParser('server.version', re.compile(r'^Version:?\s*(\d+\.\d+\.\d+\.\d+)$', re.IGNORECASE)),
-
-            # Backup Events
-            EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE)),
-            EventParser('backup.hold.error', re.compile(r'The command is already running', re.IGNORECASE)),
-            EventParser('backup.query', re.compile(r'(?:^|,\s*)([^:]+):(\d+)(?=\s*(?:,|$))', re.IGNORECASE), 'findall', 'ignore'),
-            EventParser('backup.error', re.compile(r'A previous save has not been completed', re.IGNORECASE)),
-            EventParser('backup.resume', re.compile(r'Changes to the world are resumed', re.IGNORECASE)),
-        ]
+        self.parsers = default_parsers()
 
     async def send_command(self, command: str, sleep: int = 0):
         """
@@ -85,28 +68,13 @@ class BedrockServer:
             line = (await self.__process.stdout.readline()).decode().rstrip()
             line = '] '.join(line.split('] ')[1:]) if line.split('] ')[1:] else line
 
-            parsed_line = False
-            propagate_line = True
+            parsed = parse_line(self.parsers, line)
+            if parsed:
+                self.emit(parsed.name, line, *parsed.args)
 
-            # This is a bit slow, should try reduce from O(n) to O(1)
-            for event in self.parsers:
-                if event.check_type == 'findall':
-                    matches = event.regex.findall(line)
-                    if matches:
-                        parsed_line = True
-                        propagate_line = event.print_type == 'full'
-                        self.emit(event.name, line, *matches)
-                        break
-
-                elif match := event.regex.search(line):
-                    parsed_line = True
-                    propagate_line = event.print_type == 'full'
-                    self.emit(event.name, line, *match.groups())
-                    break
-
-            if not parsed_line and line: # Check that a line exists so it wont print empty lines
+            if not parsed and line: # Check that a line exists so it wont print empty lines
                 logger.info(line)
-            elif parsed_line and propagate_line:
+            elif parsed and parsed.propagate:
                 logger.info(f'{Colors.YELLOW}{line}{Colors.END}')
 
     async def start(self, update: bool | None = None):

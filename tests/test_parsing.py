@@ -18,7 +18,7 @@ def events(log: str) -> list[tuple[str, tuple]]:
 
 def test_bds_log_events_in_order():
     names = [name for name, _ in events('bds.log')]
-    assert names == ['server.start', 'backup.hold', 'backup.query', 'backup.resume', 'server.stop']
+    assert names == ['server.start', 'backup.hold', 'backup.query', 'backup.resume']
 
 
 def test_backup_query_file_list():

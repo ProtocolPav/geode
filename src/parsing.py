@@ -14,15 +14,11 @@ class ParsedLine:
 def default_parsers() -> list[EventParser]:
     """
     The console lines Geode reacts to. Player events (joins, leaves, chat) belong to Amethyst,
-    so Geode only parses lifecycle and backup lines.
+    so Geode only parses lifecycle and backup lines. Stops and crashes come from the process exit code.
     """
     return [
         # Server Events
         EventParser('server.start', re.compile(r'^Server started', re.IGNORECASE)),
-        EventParser('server.stop', re.compile(r'^Quit correctly', re.IGNORECASE)),
-        EventParser('server.stop', re.compile(r'^Exiting program', re.IGNORECASE)),
-        EventParser('server.crash', re.compile(r'^Killed', re.IGNORECASE)),
-        EventParser('server.crash', re.compile(r'^Crash', re.IGNORECASE)),
 
         # Backup Events
         EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE)),

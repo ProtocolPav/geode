@@ -1,6 +1,8 @@
 import asyncio.subprocess
 import asyncio
+import os
 import platform
+import signal
 from datetime import datetime
 
 import demoji
@@ -27,6 +29,7 @@ from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
+    _stopping: bool = False
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()
@@ -63,7 +66,11 @@ class BedrockServer:
         Processes the Minecraft BDS output and fires any events
         """
         while True:
-            line = self.runtime.message((await self.__process.stdout.readline()).decode().rstrip())
+            raw = await self.__process.stdout.readline()
+            if not raw:  # EOF: the process has exited, __watch_exit handles it
+                break
+
+            line = self.runtime.message(raw.decode(errors='replace').rstrip())
 
             parsed = parse_line(self.parsers, line)
             if parsed:
@@ -73,6 +80,20 @@ class BedrockServer:
                 logger.info(line)
             elif parsed and parsed.propagate:
                 logger.info(f'{Colors.YELLOW}{line}{Colors.END}')
+
+    async def __watch_exit(self):
+        """
+        Waits for the server process to exit. A non-zero exit that Geode did not ask for is a crash.
+        Exit codes work the same for every runtime, unlike crash messages in the log.
+        """
+        exit_code = await self.__process.wait()
+
+        if exit_code != 0 and not self._stopping:
+            logger.error(f'Server process exited unexpectedly with code {exit_code}')
+            self.emit('server.crash', exit_code)
+        else:
+            logger.info(f'Server process exited with code {exit_code}')
+            self.emit('server.stop', exit_code)
 
     async def start(self, update: bool | None = None):
         """
@@ -94,20 +115,25 @@ class BedrockServer:
             for prop, val in self.properties.items():
                 logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
 
+            self._stopping = False
+            # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
+            # stderr goes into stdout so an unread pipe can never fill up and block the server.
             self.__process = await asyncio.subprocess.create_subprocess_exec(
                 *self.runtime.command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 limit= 1024 * 512,
                 cwd=self.runtime.server_dir,
-                env=self.runtime.env())
+                env=self.runtime.env(),
+                start_new_session=True)
             logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
 
             self.start_time = datetime.now()
 
             self.__tasks = [
-                asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output")
+                asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output"),
+                asyncio.create_task(self.__watch_exit(), name=f"Bedrock Server Exit Watcher"),
             ]
         elif self.__process and self.__process.returncode is None:
             raise InternalServerError('Cannot start the server because it is already running')
@@ -116,6 +142,7 @@ class BedrockServer:
 
     async def stop(self):
         if self.__process and self.__process.returncode is None and self.status == 'started':
+            self._stopping = True
             await self.send_command('save resume')
             await self.send_command('stop')
         elif not self.__process or self.__process.returncode is not None:
@@ -124,12 +151,16 @@ class BedrockServer:
             raise InternalServerError(f'Cannot stop the server. Required Status: started. Current status: {self.status}')
 
     async def kill(self):
-        for task in self.__tasks:
-            task.cancel()
+        if not self.running:
+            raise InternalServerError('Cannot kill the server because it is not running')
 
-        self.__process.terminate()
+        self._stopping = True
+        try:
+            os.killpg(self.__process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
         await self.__process.wait()
-
         self.status = 'stopped'
 
     @property
@@ -181,32 +212,25 @@ class BedrockServer:
         await self.disconnect_all()
 
     @events.on('server.stop')
-    async def on_server_stop(self, line: str):
+    async def on_server_stop(self, exit_code: int):
         """
-        When the server has stopped.
+        When the server process has exited.
 
-        :param line: The console log line where the event occurs
+        :param exit_code: The exit code of the server process
         """
         self.status = 'stopped'
 
-        for task in self.__tasks:
-            task.cancel()
-
-        self.__process.terminate()
-
         await RelayHandler.relay_stop(await self.api.get())
         await self.disconnect_all()
-        # Clean up pending tasks, like the server output, etc.
-        # Log to all the correct locations
 
     @events.on('server.crash')
-    async def on_server_crash(self, line: str):
+    async def on_server_crash(self, exit_code: int):
         """
-        When the server has stopped.
+        When the server process exited with a non-zero code that Geode did not ask for.
 
-        :param line: The console log line where the event occurs
+        :param exit_code: The exit code of the server process
         """
-        await self.on_server_stop(line)
+        await self.on_server_stop(exit_code)
 
         await RelayHandler.relay_crash(await self.api.get())
 

@@ -57,19 +57,6 @@ def alive(pid: int) -> bool:
     return stat.exists() and stat.read_text().split()[2] != 'Z'
 
 
-@pytest.fixture
-def relay():
-    with mock.patch('src.server.RelayHandler') as relay, \
-         mock.patch.object(BedrockServer, 'disconnect_all', mock.AsyncMock()), \
-         mock.patch('src.server.installation.ensure_unmined', mock.AsyncMock()), \
-         mock.patch.object(BedrockServer, 'api') as api:
-        api.get = mock.AsyncMock()
-        relay.relay_start = mock.AsyncMock()
-        relay.relay_stop = mock.AsyncMock()
-        relay.relay_crash = mock.AsyncMock()
-        yield relay
-
-
 def make_server(tmp_path) -> BedrockServer:
     (tmp_path / 'server.properties').write_text('level-name=Test\n')
     server = BedrockServer(FakeRuntime(tmp_path))

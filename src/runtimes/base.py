@@ -39,6 +39,23 @@ class ServerRuntime(ABC):
     def message(self, raw: str) -> str:
         """Strip the runtime's log prefix (timestamp, level) from a console line."""
 
-    async def available_update(self) -> str | None:
-        """The version an update would install, or None if there is nothing to update."""
+    # Whether Geode can roll an update back: install_versions() takes any earlier versions, and
+    # rollback_files lists what the server install overwrites in server_dir.
+    supports_rollback: bool = False
+    rollback_files: tuple[str, ...] = ()
+
+    async def installed_versions(self) -> dict[str, str | None]:
+        """Installed version of each component, e.g. {'minecraft': '1.26.70.3'}."""
+        return {'minecraft': self.version()}
+
+    def pinned_versions(self) -> dict[str, str]:
+        """Components held at a version on purpose."""
+        return {}
+
+    async def available_update(self) -> dict[str, str] | None:
+        """The components an update would change, with their new versions, or None if there is nothing to update."""
         return None
+
+    async def install_versions(self, versions: dict[str, str | None]) -> None:
+        """Install exactly these component versions (None removes an optional component). Rollback runtimes only."""
+        raise NotImplementedError

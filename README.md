@@ -104,7 +104,9 @@ Geode runs plain Bedrock Dedicated Server by default. It can instead run BDS thr
 server:
   runtime: endstone   # or: bds (default)
   endstone:
-    version: "0.11.17" # pinned Endstone release; it installs the BDS version it supports
+    version: null      # null follows the latest release; "0.11.17" holds it
+    endweave: true     # lets clients on other protocol versions join
+    endweave_version: null
 ```
 
 Endstone lives in its own virtual environment at `/endstone`. Mount a volume there so it survives image rebuilds:
@@ -113,7 +115,9 @@ Endstone lives in its own virtual environment at `/endstone`. Mount a volume the
 -v geode-endstone:/endstone
 ```
 
-With Endstone, the BDS version follows the pinned Endstone release, so a new Mojang release is only installed once Endstone supports it. Geode refuses to start Endstone on a world that a newer BDS has already opened, since that would downgrade it. Endstone sends Sentry crash reports and bStats usage statistics by default.
+With Endstone, the BDS version follows the Endstone release, so a new Mojang release is only installed once Endstone supports it. [Endweave](https://github.com/EndstoneMC/endweave) lets players on a newer client join in the meantime.
+
+Endstone and Endweave updates (on start, when the server has been empty for 20 minutes, or through `POST /updates/apply`) always go through one flow: back up the world, snapshot the BDS files, install, start, and if the server does not start, reinstall the previous versions and restore the BDS files and the world backup. `GET /updates` shows the installed, available and pinned versions and the last result. Geode refuses to start Endstone on a world that a newer BDS has already opened, since that would downgrade it. Endstone sends Sentry crash reports and bStats usage statistics by default.
 
 ### Custom Map Rendering
 
@@ -151,6 +155,8 @@ POST /controls/start    # Start the server
 POST /controls/stop     # Stop the server
 POST /controls/restart  # Restart the server
 GET  /controls/logs     # Live log stream (SSE)
+GET  /updates           # Installed, available and pinned versions, last update result
+POST /updates/apply     # Apply the available update (backup first, rollback on Endstone)
 ```
 
 Full API documentation available at `/api/docs` when the server is running.

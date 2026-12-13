@@ -5,10 +5,20 @@ import sys
 from pathlib import Path
 
 import asyncio
+import json
+
+import httpx
+from packaging.version import Version
 from sanic.log import logger, Colors
 
 from src.models.settings import EndstoneSettings
 from src.runtimes.base import ServerRuntime, SERVER_DIR
+
+PACKAGES = {'endstone': 'endstone', 'endweave': 'endstone-endweave'}
+PYPI_URL = 'https://pypi.org/pypi/{package}/json'
+# What Endstone's launcher overwrites when it installs another BDS version (endstone/cli/base.py)
+BDS_FILES = ('bedrock_server', 'behavior_packs', 'resource_packs', 'definitions', 'bedrock_server_how_to.html',
+             'profanity_filter.wlist', 'release-notes.txt', 'server.properties', 'version.txt')
 
 ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]')
 # Endstone (spdlog):  [12:00:01 I]: msg   [12:00:01] [Server thread/INFO]: msg
@@ -38,6 +48,8 @@ class EndstoneRuntime(ServerRuntime):
     Endstone release supports, checks its SHA256, and writes version.txt.
     """
     name = 'endstone'
+    supports_rollback = True
+    rollback_files = BDS_FILES
 
     def __init__(self, settings: EndstoneSettings, server_dir: Path = SERVER_DIR):
         super().__init__(server_dir)
@@ -87,37 +99,126 @@ class EndstoneRuntime(ServerRuntime):
             raise RuntimeError(f'{" ".join(command)} failed with code {code}: {output[-2000:]}')
         return output
 
-    async def installed_endstone(self) -> str | None:
+    async def installed_versions(self) -> dict[str, str | None]:
+        """
+        Minecraft (from version.txt), Endstone and Endweave (from the Endstone environment).
+        """
+        versions: dict[str, str | None] = {'minecraft': self.version(), **{c: None for c in PACKAGES}}
         if not self.python.exists():
-            return None
-        code, output = await self._run(str(self.python), '-c', 'import importlib.metadata as m; print(m.version("endstone"))')
-        return output if code == 0 else None
+            return versions
+
+        script = ('import importlib.metadata as m, json\n'
+                  'v = {}\n'
+                  f'for c, p in {PACKAGES!r}.items():\n'
+                  '    try: v[c] = m.version(p)\n'
+                  '    except m.PackageNotFoundError: v[c] = None\n'
+                  'print(json.dumps(v))')
+        code, output = await self._run(str(self.python), '-c', script)
+        if code == 0:
+            versions.update(json.loads(output.splitlines()[-1]))
+        return versions
+
+    async def installed_endstone(self) -> str | None:
+        return (await self.installed_versions())['endstone']
+
+    def pinned_versions(self) -> dict[str, str]:
+        pins = {'endstone': self.settings.version, 'endweave': self.settings.endweave_version}
+        return {component: version for component, version in pins.items() if version and self.wanted(component)}
+
+    def wanted(self, component: str) -> bool:
+        return component != 'endweave' or self.settings.endweave
+
+    @staticmethod
+    async def latest_release(package: str) -> str:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(PYPI_URL.format(package=package), timeout=30)
+            response.raise_for_status()
+            return response.json()['info']['version']
+
+    async def available_update(self) -> dict[str, str] | None:
+        """
+        Newer releases of the components that are installed, wanted and not pinned.
+        """
+        installed = await self.installed_versions()
+        pinned = self.pinned_versions()
+        update = {}
+
+        for component, package in PACKAGES.items():
+            if not self.wanted(component) or component in pinned or installed[component] is None:
+                continue
+
+            latest = await self.latest_release(package)
+            if Version(latest) > Version(installed[component]):
+                update[component] = latest
+
+        return update or None
 
     async def supported_minecraft(self) -> str:
         return await self._check(str(self.python), '-c', 'import endstone; print(endstone.__minecraft_version__)')
 
-    async def prepare(self, update: bool) -> None:
-        self.server_dir.mkdir(parents=True, exist_ok=True)
-
+    def _uv(self) -> str:
         uv = shutil.which('uv')
         if uv is None:
             raise RuntimeError('The endstone runtime needs uv to install Endstone')
+        return uv
 
+    async def install_versions(self, versions: dict[str, str | None]) -> None:
+        """
+        Install these exact versions (None: latest for Endstone, removed for Endweave), in one resolve,
+        so Endstone and Endweave are always a compatible set.
+        """
+        uv = self._uv()
         if not self.python.exists():
             logger.info(f'Creating the Endstone environment in {self.venv}...')
             await self._check(uv, 'venv', str(self.venv), '--python', sys.executable)
 
-        installed = await self.installed_endstone()
-        pinned = self.settings.version
+        install = []
+        remove = []
+        for component, version in versions.items():
+            package = PACKAGES[component]
+            if version:
+                install.append(f'{package}=={version}')
+            elif component == 'endstone':
+                install.append(package)
+            else:
+                remove.append(package)
 
-        if installed is None or (pinned and installed != pinned) or (not pinned and update):
-            spec = f'endstone=={pinned}' if pinned else 'endstone'
-            logger.info(f'{Colors.BOLD}{Colors.BLUE}Installing {spec}...{Colors.END} (installed: {installed or "none"})')
-            await self._check(uv, 'pip', 'install', '--python', str(self.python), '--upgrade', spec)
-            installed = await self.installed_endstone()
+        if install:
+            logger.info(f'{Colors.BOLD}{Colors.BLUE}Installing {", ".join(install)}...{Colors.END}')
+            await self._check(uv, 'pip', 'install', '--python', str(self.python), *install)
+        if remove:
+            code, output = await self._run(uv, 'pip', 'uninstall', '--python', str(self.python), *remove)
+            if code == 0:
+                logger.info(f'Removed {", ".join(remove)}')
+
+    async def prepare(self, update: bool) -> None:
+        """
+        Installs what is missing and what the pins ask for. It never upgrades an unpinned package on its own:
+        that goes through Geode's update flow, which backs up first and can roll back.
+        """
+        self.server_dir.mkdir(parents=True, exist_ok=True)
+
+        installed = await self.installed_versions()
+        pinned = self.pinned_versions()
+        changes: dict[str, str | None] = {}
+
+        for component in PACKAGES:
+            if not self.wanted(component):
+                if installed[component] is not None:
+                    changes[component] = None
+            elif component in pinned and installed[component] != pinned[component]:
+                changes[component] = pinned[component]
+            elif installed[component] is None:
+                changes[component] = None if component == 'endstone' else await self.latest_release(PACKAGES[component])
+
+        if changes:
+            await self.install_versions(changes)
+            installed = await self.installed_versions()
 
         supported = await self.supported_minecraft()
-        logger.info(f'Endstone {Colors.CYAN}{installed}{Colors.END} runs Minecraft {Colors.CYAN}{supported}{Colors.END}')
+        extra = f', Endweave {Colors.CYAN}{installed["endweave"]}{Colors.END}' if installed['endweave'] else ''
+        logger.info(f'Endstone {Colors.CYAN}{installed["endstone"]}{Colors.END} runs Minecraft '
+                    f'{Colors.CYAN}{supported}{Colors.END}{extra}')
 
         self._guard_downgrade(supported)
 

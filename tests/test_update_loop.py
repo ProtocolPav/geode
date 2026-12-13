@@ -14,9 +14,9 @@ def geode():
 
     g = asyncio.run(make())
     g.server.status = 'started'
-    g.update_server = mock.AsyncMock()
+    g.updates.apply = mock.AsyncMock()
     g.server.online_players = mock.AsyncMock(return_value=[])
-    g.server.runtime.available_update = mock.AsyncMock(return_value='1.26.80.1')
+    g.server.runtime.available_update = mock.AsyncMock(return_value={'minecraft': '1.26.80.1'})
     return g
 
 
@@ -29,20 +29,20 @@ def test_players_online_reset_the_timer(geode):
     geode.server.online_players.return_value = ['someone']
     run(geode.update_if_empty_loop())
     assert geode.empty_since is None
-    geode.update_server.assert_not_called()
+    geode.updates.apply.assert_not_called()
 
 
 def test_waits_twenty_minutes(geode):
     run(geode.update_if_empty_loop())
     assert geode.empty_since is not None
     run(geode.update_if_empty_loop())
-    geode.update_server.assert_not_called()
+    geode.updates.apply.assert_not_called()
 
 
 def test_updates_after_twenty_empty_minutes(geode):
     geode.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
-    geode.update_server.assert_called_once()
+    geode.updates.apply.assert_called_once()
     assert geode.empty_since is None
 
 
@@ -50,7 +50,7 @@ def test_no_update_available(geode):
     geode.empty_since = datetime.now() - timedelta(minutes=21)
     geode.server.runtime.available_update.return_value = None
     run(geode.update_if_empty_loop())
-    geode.update_server.assert_not_called()
+    geode.updates.apply.assert_not_called()
 
 
 def test_only_while_started(geode):
@@ -58,4 +58,4 @@ def test_only_while_started(geode):
     geode.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
     assert geode.empty_since is None
-    geode.update_server.assert_not_called()
+    geode.updates.apply.assert_not_called()

@@ -7,8 +7,10 @@ from src.handlers.loop import LoopHandler
 from src.handlers.restoration import RestorationHandler
 from src.models.messages import DiscordMessage, Message
 from src.server import BedrockServer
+from src.updates import UpdateManager
 from src.handlers.config import ConfigHandler
 
+from sanic.exceptions import SanicException
 from sanic.log import logger, Colors
 
 EMPTY_CHECK_INTERVAL = 300  # seconds between checks for an empty server
@@ -29,6 +31,7 @@ class Geode:
         logger.info(f'Running Geode {Colors.PURPLE}{self.version}{Colors.END}')
         self.server = server
         self.empty_since: datetime | None = None
+        self.updates = UpdateManager(self)
 
         if self.config.get('updates', {}).get('auto_update_if_empty', False):
             self.looper.add_loop(Geode.update_if_empty_loop, 'Update If Empty Loop', EMPTY_CHECK_INTERVAL, 120)
@@ -52,23 +55,31 @@ class Geode:
 
         await self.server.start()
 
-    async def update_server(self):
+    def ensure_not_updating(self):
         """
-        Back up the world, stop the server, install the latest version and start it again.
+        For API actions that would interfere with an update (start, stop, restart, backup, restore).
         """
-        logger.info('Backing up before updating...')
-        await self.initiate_save('backup')
+        if self.updates.in_progress:
+            raise SanicException('An update is in progress. Try again when it has finished (GET /updates).', status_code=409)
 
-        while self.server.status != 'started':
-            await asyncio.sleep(1)
+    async def start_server(self):
+        """
+        Start the server when Geode starts. On a runtime with rollback, a pending update is applied first
+        if updates.auto_update_on_start is on, through the update flow (backup first, roll back on failure).
+        """
+        if self.runtime_updates_on_start():
+            try:
+                if await self.server.runtime.available_update():
+                    await self.updates.apply()
+                    if self.server.running:
+                        return
+            except Exception as e:
+                logger.error(f'Could not check for or apply updates on start: {e}')
 
-        logger.info('Backup complete. Stopping server to update...')
-        await self.server.stop()
+        await self.server.start()
 
-        while self.server.status != 'stopped':
-            await asyncio.sleep(1)
-
-        await self.server.start(update=True)
+    def runtime_updates_on_start(self) -> bool:
+        return self.server.runtime.supports_rollback and self.config.get('updates', {}).get('auto_update_on_start', True)
 
     async def update_if_empty_loop(self):
         """
@@ -90,11 +101,11 @@ class Geode:
         if now - self.empty_since < EMPTY_UPDATE_AFTER:
             return
 
-        version = await self.server.runtime.available_update()
-        if version:
-            logger.info(f'Server has been empty since {self.empty_since:%H:%M}. Updating to {Colors.YELLOW}{version}{Colors.END}')
+        update = await self.server.runtime.available_update()
+        if update and not self.updates.in_progress:
+            logger.info(f'Server has been empty since {self.empty_since:%H:%M}. Updating {Colors.YELLOW}{update}{Colors.END}')
             self.empty_since = None
-            await self.update_server()
+            await self.updates.apply()
 
     async def initiate_save(self, save_type: Literal['backup', 'map_update']):
         if self.server.status != 'started':

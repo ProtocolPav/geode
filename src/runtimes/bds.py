@@ -41,11 +41,11 @@ class BdsRuntime(ServerRuntime):
         latest.raise_for_status()
         return latest.json()['linux']['stable']
 
-    async def available_update(self) -> str | None:
+    async def available_update(self) -> dict[str, str] | None:
         async with httpx.AsyncClient() as client:
             version = await self.latest_version(client)
 
-        return version if version != self.version() else None
+        return {'minecraft': version} if version != self.version() else None
 
     async def prepare(self, update: bool) -> None:
         self.server_dir.mkdir(parents=True, exist_ok=True)

@@ -2,7 +2,11 @@
 server:
   runtime: bds # bds: plain Bedrock Dedicated Server. endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone)
   endstone:
-    version: "0.11.17" # Pinned Endstone release. Endstone installs the BDS version it supports. null installs the latest
+    # Pins. null follows the latest release through Geode's update flow (backup, install, start, roll back if the
+    # server does not start). A version holds that package on purpose. Endstone installs the BDS version it supports.
+    version: null # e.g. "0.11.17"
+    endweave: true # Lets clients on other protocol versions join (https://github.com/EndstoneMC/endweave)
+    endweave_version: null
     path: /endstone # Endstone's virtual environment. Mount a volume here so it survives image rebuilds
 
 # Backup Configuration
@@ -65,7 +69,7 @@ restarts:
 
 # Update Configuration
 updates:
-  auto_update_on_start: true
+  auto_update_on_start: true # On Endstone, applied through the update flow when Geode starts
   auto_update_if_empty: true # If server is empty for 20 minutes and updates are available, apply them
 
 # Maintenance Mode Configuration

@@ -100,28 +100,68 @@ def test_existing_version_txt_is_left_alone(tmp_path):
     r._guard_downgrade('26.70')
 
 
-@pytest.mark.parametrize('pinned, installed, update, expect_install', [
-    ('0.11.17', None, False, True),       # fresh
-    ('0.11.17', '0.11.17', True, False),  # pinned and installed
-    ('0.11.17', '0.11.16', False, True),  # pin changed: applied even without auto update
-    (None, '0.11.16', False, False),      # latest, but updates off
-    (None, '0.11.16', True, True),        # latest, updates on
-])
-def test_prepare_install_decision(tmp_path, pinned, installed, update, expect_install):
-    r = runtime(tmp_path, pinned)
-    r.venv.joinpath('bin').mkdir(parents=True)
-    r.python.touch()
-    check = mock.AsyncMock(return_value='26.70')
+def versions(endstone=None, endweave=None):
+    return {'minecraft': '26.70', 'endstone': endstone, 'endweave': endweave}
 
-    with mock.patch('src.runtimes.endstone.shutil.which', return_value='/usr/bin/uv'), \
-         mock.patch.object(EndstoneRuntime, 'installed_endstone', mock.AsyncMock(return_value=installed)), \
-         mock.patch.object(EndstoneRuntime, '_check', check):
+
+@pytest.mark.parametrize('settings, installed, update, expected', [
+    # fresh: Endstone latest, Endweave latest from PyPI
+    ({}, versions(), True, {'endstone': None, 'endweave': '0.7.1'}),
+    # installed and unpinned: start never upgrades, even with auto update on
+    ({}, versions('0.11.16', '0.7.0'), True, None),
+    # a changed pin is applied on start
+    ({'version': '0.11.17'}, versions('0.11.16', '0.7.0'), False, {'endstone': '0.11.17'}),
+    ({'endweave_version': '0.6.0'}, versions('0.11.17', '0.7.0'), False, {'endweave': '0.6.0'}),
+    # Endweave turned off: removed
+    ({'endweave': False}, versions('0.11.17', '0.7.0'), False, {'endweave': None}),
+    ({'endweave': False}, versions('0.11.17'), False, None),
+])
+def test_prepare_installs_only_missing_and_pinned(tmp_path, settings, installed, update, expected):
+    r = EndstoneRuntime(EndstoneSettings(path=str(tmp_path / 'endstone'), **settings), tmp_path)
+    with mock.patch.object(EndstoneRuntime, 'installed_versions', mock.AsyncMock(return_value=installed)), \
+         mock.patch.object(EndstoneRuntime, 'latest_release', mock.AsyncMock(return_value='0.7.1')), \
+         mock.patch.object(EndstoneRuntime, 'supported_minecraft', mock.AsyncMock(return_value='26.70')), \
+         mock.patch.object(EndstoneRuntime, 'install_versions', mock.AsyncMock()) as install:
         asyncio.run(r.prepare(update=update))
 
-    installs = [c for c in check.await_args_list if 'install' in c.args]
-    assert bool(installs) == expect_install
-    if installs:
-        assert installs[0].args[-1] == (f'endstone=={pinned}' if pinned else 'endstone')
+    if expected is None:
+        install.assert_not_called()
+    else:
+        install.assert_awaited_once_with(expected)
+
+
+@pytest.mark.parametrize('settings, installed, latest, expected', [
+    ({}, versions('0.11.16', '0.7.0'), {'endstone': '0.11.17', 'endstone-endweave': '0.7.0'}, {'endstone': '0.11.17'}),
+    ({}, versions('0.11.17', '0.7.0'), {'endstone': '0.11.17', 'endstone-endweave': '0.7.1'}, {'endweave': '0.7.1'}),
+    ({}, versions('0.11.17', '0.7.0'), {'endstone': '0.11.17', 'endstone-endweave': '0.7.0'}, None),
+    # pinned components are never offered
+    ({'version': '0.11.16'}, versions('0.11.16', '0.7.0'), {'endstone': '0.11.17', 'endstone-endweave': '0.7.0'}, None),
+    # Endweave off: not offered
+    ({'endweave': False}, versions('0.11.17', '0.7.0'), {'endstone': '0.11.17', 'endstone-endweave': '0.7.1'}, None),
+    # an older release on PyPI (yanked latest) is not an update
+    ({}, versions('0.11.17', '0.7.0'), {'endstone': '0.11.16', 'endstone-endweave': '0.7.0'}, None),
+])
+def test_available_update(tmp_path, settings, installed, latest, expected):
+    r = EndstoneRuntime(EndstoneSettings(path=str(tmp_path / 'endstone'), **settings), tmp_path)
+    with mock.patch.object(EndstoneRuntime, 'installed_versions', mock.AsyncMock(return_value=installed)), \
+         mock.patch.object(EndstoneRuntime, 'latest_release', mock.AsyncMock(side_effect=lambda p: latest[p])):
+        assert asyncio.run(r.available_update()) == expected
+
+
+def test_install_versions_is_one_resolve(tmp_path):
+    r = runtime(tmp_path)
+    r.venv.joinpath('bin').mkdir(parents=True)
+    r.python.touch()
+    check = mock.AsyncMock(return_value='')
+    run_ = mock.AsyncMock(return_value=(0, ''))
+    with mock.patch('src.runtimes.endstone.shutil.which', return_value='/usr/bin/uv'), \
+         mock.patch.object(EndstoneRuntime, '_check', check), mock.patch.object(EndstoneRuntime, '_run', run_):
+        asyncio.run(r.install_versions({'endstone': '0.11.17', 'endweave': '0.7.0'}))
+        asyncio.run(r.install_versions({'endweave': None}))
+
+    assert check.await_args_list[0].args[-2:] == ('endstone==0.11.17', 'endstone-endweave==0.7.0')
+    assert run_.await_args_list[0].args[1:3] == ('pip', 'uninstall')
+    assert run_.await_args_list[0].args[-1] == 'endstone-endweave'
 
 
 def test_real_launcher_lines(tmp_path):

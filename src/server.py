@@ -30,6 +30,7 @@ from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
     _stopping: bool = False
+    last_backup: str | None = None  # Path of the last successful backup, as RestorationHandler takes it
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()
@@ -248,7 +249,7 @@ class BedrockServer:
                 await backup_handler.map_update()
                 self.emit('broadcast.message', f'Map Update complete!')
             elif self.status == 'backup':
-                await backup_handler.backup()
+                self.last_backup = await backup_handler.backup()
         finally:
             await self.send_command('save resume')
 

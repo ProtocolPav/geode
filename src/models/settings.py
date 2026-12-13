@@ -6,7 +6,11 @@ from pydantic import BaseModel, ConfigDict
 class EndstoneSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    version: str | None = '0.11.17'  # Pinned Endstone release. None installs the latest.
+    # Pins. A version holds that package on purpose; None follows the latest release through Geode's
+    # update flow (backup, install, start, roll back if the server does not start).
+    version: str | None = None
+    endweave: bool = True  # Install Endweave, so clients on other protocol versions can join
+    endweave_version: str | None = None
     path: str = '/endstone'  # Holds the Endstone virtual environment, apart from Geode's and from server/
 
 

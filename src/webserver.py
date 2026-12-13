@@ -94,7 +94,7 @@ async def init_handler(application: Sanic):
     global handler
     application.ctx.preemption = False
     handler = geode.Geode()
-    await handler.server.start()
+    await handler.start_server()
     application.ext.dependency(handler)
 
 @app.before_server_stop

@@ -70,4 +70,4 @@ def test_bds_available_update(tmp_path):
     with mock.patch.object(BdsRuntime, 'latest_version', mock.AsyncMock(return_value='1.26.70.3')):
         assert run(runtime.available_update()) is None
     with mock.patch.object(BdsRuntime, 'latest_version', mock.AsyncMock(return_value='1.26.80.1')):
-        assert run(runtime.available_update()) == '1.26.80.1'
+        assert run(runtime.available_update()) == {'minecraft': '1.26.80.1'}

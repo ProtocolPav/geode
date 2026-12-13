@@ -1,5 +1,6 @@
 import asyncio
 import shutil
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -39,10 +40,10 @@ class UpdateResult:
 
 class UpdateManager:
     """
-    Applies server updates. On a runtime that supports rollback (Endstone), an update is:
-    back up the world, snapshot the files the server install overwrites, install the new versions, start,
-    and if the server does not reach "started", reinstall the old versions, restore the snapshot and the
-    world backup (a world opened by a newer BDS may not load on an older one), and start again.
+    Applies server updates, the same way on every runtime: back up the world, snapshot the files the install
+    overwrites (runtime.rollback_files, if any), install the new versions, start. If the server does not reach
+    "started", reinstall the previous versions, restore the snapshot and the world backup (a world opened by a
+    newer BDS may not load on an older one), and start again.
     """
 
     def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, start_timeout: float = START_TIMEOUT):
@@ -67,7 +68,6 @@ class UpdateManager:
     async def status(self) -> dict:
         return {
             'runtime': self.runtime.name,
-            'supports_rollback': self.runtime.supports_rollback,
             'installed': await self.runtime.installed_versions(),
             'available': await self.runtime.available_update(),
             'pinned': self.runtime.pinned_versions(),
@@ -88,12 +88,10 @@ class UpdateManager:
 
             try:
                 target = await self.runtime.available_update()
-                if not target:
-                    result.outcome = 'up_to_date'
-                elif self.runtime.supports_rollback:
-                    await self._apply_with_rollback(result, target)
+                if target:
+                    await self._update(result, target)
                 else:
-                    await self._apply_simple(result, target)
+                    result.outcome = 'up_to_date'
             except Exception as e:
                 logger.exception(f'Update failed: {e}')
                 if result.outcome == 'running':
@@ -104,24 +102,7 @@ class UpdateManager:
 
             return result
 
-    async def _apply_simple(self, result: UpdateResult, target: dict[str, str]):
-        """
-        Runtimes without rollback (plain BDS): back up, stop, start with update.
-        """
-        result.target = target
-        result.previous = await self.runtime.installed_versions()
-        result.backup = await self._backup()
-
-        if self.server.running:
-            await self._stop()
-
-        await self.server.start(update=True)
-        if not await self._wait_started():
-            raise UpdateFailed('The server did not start after the update')
-
-        result.outcome = 'updated'
-
-    async def _apply_with_rollback(self, result: UpdateResult, target: dict[str, str]):
+    async def _update(self, result: UpdateResult, target: dict[str, str]):
         previous = await self.runtime.installed_versions()
         result.previous = previous
         result.target = target
@@ -131,11 +112,12 @@ class UpdateManager:
         result.backup = await self._backup()
         if self.server.running:
             await self._stop()
-        await asyncio.to_thread(self._snapshot)
+        if self.runtime.rollback_files:
+            await asyncio.to_thread(self._snapshot)
 
         try:
             await self.runtime.install_versions(target)
-            await self.server.start(update=False)
+            await self.server.start()
             if not await self._wait_started():
                 raise UpdateFailed('The server did not start after the update')
         except Exception as e:
@@ -153,11 +135,12 @@ class UpdateManager:
                 await self.server.kill()
             await self._wait_stopped()
 
-            await self.runtime.install_versions({component: previous.get(component) for component in target})
-            await asyncio.to_thread(self._restore_snapshot)
+            await self.runtime.install_versions({component: previous[component] for component in target})
+            if self.runtime.rollback_files:
+                await asyncio.to_thread(self._restore_snapshot)
             await RestorationHandler(result.backup).restore_backup()
 
-            await self.server.start(update=False)
+            await self.server.start()
             if not await self._wait_started():
                 raise UpdateFailed('The server did not start after rolling back')
         except Exception as e:
@@ -222,13 +205,20 @@ class UpdateManager:
         if self.snapshot_dir.exists():
             shutil.rmtree(self.snapshot_dir)
         self.snapshot_dir.mkdir(parents=True)
+        logger.info(f'Snapshotting the server files to {self.snapshot_dir} for rollback...')
 
         for name in self.runtime.rollback_files:
             source = self.runtime.server_dir / name
+            start = time.monotonic()
             if source.is_dir():
                 shutil.copytree(source, self.snapshot_dir / name, symlinks=True)
+                files = sum(1 for f in source.rglob('*') if f.is_file())
             elif source.exists():
                 shutil.copy2(source, self.snapshot_dir / name)
+                files = 1
+            else:
+                continue
+            logger.info(f'  {name}: {files} file(s) in {time.monotonic() - start:.1f}s')
 
     def _restore_snapshot(self):
         for name in self.runtime.rollback_files:

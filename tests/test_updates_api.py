@@ -14,10 +14,10 @@ from src.updates import UpdateManager, UpdateResult
 
 def make_geode(available=None):
     runtime = SimpleNamespace(
-        name='endstone', supports_rollback=True,
-        installed_versions=mock.AsyncMock(return_value={'minecraft': '26.70', 'endstone': '0.11.17', 'endweave': '0.7.0'}),
+        name='endstone',
+        installed_versions=mock.AsyncMock(return_value={'minecraft': '26.70', 'endstone': '0.11.17'}),
         available_update=mock.AsyncMock(return_value=available),
-        pinned_versions=lambda: {'endweave': '0.7.0'},
+        pinned_versions=lambda: {},
     )
     geode = SimpleNamespace(server=SimpleNamespace(runtime=runtime))
     geode.updates = UpdateManager(geode)
@@ -30,7 +30,7 @@ def test_status():
                                              target={'endstone': '0.11.18'}, error='did not start')
     body = json.loads(asyncio.run(update_status(None, geode)).body)
     assert body['available'] == {'endstone': '0.11.18'}
-    assert body['pinned'] == {'endweave': '0.7.0'}
+    assert body['pinned'] == {}
     assert body['installed']['endstone'] == '0.11.17'
     assert body['last_result']['outcome'] == 'rolled_back'
     assert body['in_progress'] is False

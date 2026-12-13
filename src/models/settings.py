@@ -3,14 +3,19 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 
+class BdsSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    # Pin. None follows the latest stable BDS through Geode's update flow; a version holds it on purpose.
+    version: str | None = None
+
+
 class EndstoneSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    # Pins. A version holds that package on purpose; None follows the latest release through Geode's
-    # update flow (backup, install, start, roll back if the server does not start).
+    # Pin. None follows the latest Endstone release through Geode's update flow; a version holds it on purpose.
+    # Endstone installs the BDS version it supports.
     version: str | None = None
-    endweave: bool = True  # Install Endweave, so clients on other protocol versions can join
-    endweave_version: str | None = None
     path: str = '/endstone'  # Holds the Endstone virtual environment, apart from Geode's and from server/
 
 
@@ -18,6 +23,7 @@ class ServerSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     runtime: Literal['bds', 'endstone'] = 'bds'
+    bds: BdsSettings = BdsSettings()
     endstone: EndstoneSettings = EndstoneSettings()
 
 

@@ -98,15 +98,15 @@ Edit `config.yml` to configure backups, restarts, Discord relay, and other setti
 
 ### Server Runtime (BDS or Endstone)
 
-Geode runs plain Bedrock Dedicated Server by default. It can instead run BDS through [Endstone](https://github.com/EndstoneMC/endstone), which keeps vanilla gameplay and adds verified, pinnable server installs:
+Geode runs plain Bedrock Dedicated Server by default. It can instead run BDS through [Endstone](https://github.com/EndstoneMC/endstone), which keeps vanilla gameplay and adds a plugin API:
 
 ```yaml
 server:
   runtime: endstone   # or: bds (default)
+  bds:
+    version: null      # runtime: bds. null follows the latest release; "1.26.70.3" holds it
   endstone:
-    version: null      # null follows the latest release; "0.11.17" holds it
-    endweave: true     # lets clients on other protocol versions join
-    endweave_version: null
+    version: null      # runtime: endstone. null follows the latest release; "0.11.17" holds it
 ```
 
 Endstone lives in its own virtual environment at `/endstone`. Mount a volume there so it survives image rebuilds:
@@ -115,9 +115,9 @@ Endstone lives in its own virtual environment at `/endstone`. Mount a volume the
 -v geode-endstone:/endstone
 ```
 
-With Endstone, the BDS version follows the Endstone release, so a new Mojang release is only installed once Endstone supports it. [Endweave](https://github.com/EndstoneMC/endweave) lets players on a newer client join in the meantime.
+With Endstone, the BDS version follows the Endstone release, so a new Mojang release is only installed once Endstone supports it.
 
-Endstone and Endweave updates (on start, when the server has been empty for 20 minutes, or through `POST /updates/apply`) always go through one flow: back up the world, snapshot the BDS files, install, start, and if the server does not start, reinstall the previous versions and restore the BDS files and the world backup. `GET /updates` shows the installed, available and pinned versions and the last result. Geode refuses to start Endstone on a world that a newer BDS has already opened, since that would downgrade it. Endstone sends Sentry crash reports and bStats usage statistics by default.
+Updates on either runtime (on Geode start with `updates.auto_update_on_start`, when the server has been empty for 20 minutes with `updates.auto_update_if_empty`, or through `POST /updates/apply`) go through one flow: back up the world, install, start, and if the server does not start, reinstall the previous version and restore the world backup. On Endstone the BDS files are snapshotted first and restored too. `GET /updates` shows the installed, available and pinned versions and the last result. Geode refuses to start on a pin older than the installed BDS, since a world opened by a newer BDS may not load on an older one. Endstone sends Sentry crash reports and bStats usage statistics by default.
 
 ### Custom Map Rendering
 

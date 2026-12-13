@@ -64,22 +64,24 @@ class Geode:
 
     async def start_server(self):
         """
-        Start the server when Geode starts. On a runtime with rollback, a pending update is applied first
-        if updates.auto_update_on_start is on, through the update flow (backup first, roll back on failure).
+        Start the server when Geode starts. With updates.auto_update_on_start, a pending update is applied first,
+        through the update flow (backup first, roll back on failure). A server that cannot start is logged, not
+        raised, so the API stays up to diagnose it.
         """
-        if self.runtime_updates_on_start():
+        if self.config.get('updates', {}).get('auto_update_on_start', True):
             try:
                 if await self.server.runtime.available_update():
                     await self.updates.apply()
-                    if self.server.running:
-                        return
             except Exception as e:
                 logger.error(f'Could not check for or apply updates on start: {e}')
 
-        await self.server.start()
+        if self.server.running:
+            return
 
-    def runtime_updates_on_start(self) -> bool:
-        return self.server.runtime.supports_rollback and self.config.get('updates', {}).get('auto_update_on_start', True)
+        try:
+            await self.server.start()
+        except Exception as e:
+            logger.error(f'Could not start the server: {e}')
 
     async def update_if_empty_loop(self):
         """

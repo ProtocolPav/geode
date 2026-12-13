@@ -26,7 +26,7 @@ done
 class FakeRuntime(ServerRuntime):
     name = 'fake'
 
-    async def prepare(self, update: bool) -> None:
+    async def prepare(self) -> None:
         pass
 
     def command(self) -> list[str]:
@@ -37,6 +37,18 @@ class FakeRuntime(ServerRuntime):
 
     def message(self, raw: str) -> str:
         return raw
+
+    async def installed_versions(self):
+        return {'minecraft': '1.0.0'}
+
+    def pinned_versions(self):
+        return {}
+
+    async def available_update(self):
+        return None
+
+    async def install_versions(self, versions):
+        pass
 
 
 async def wait_for(predicate, timeout=5):
@@ -67,7 +79,7 @@ def make_server(tmp_path) -> BedrockServer:
 def test_stop_is_not_a_crash(tmp_path, relay):
     async def scenario():
         server = make_server(tmp_path)
-        await server.start(update=False)
+        await server.start()
         await wait_for(lambda: server.status == 'started')
         relay.relay_start.assert_awaited_with(mock.ANY, '1.0.0')
 
@@ -81,7 +93,7 @@ def test_stop_is_not_a_crash(tmp_path, relay):
 def test_unexpected_non_zero_exit_is_a_crash(tmp_path, relay):
     async def scenario():
         server = make_server(tmp_path)
-        await server.start(update=False)
+        await server.start()
         await wait_for(lambda: server.status == 'started')
 
         await server.send_command('crash')
@@ -95,7 +107,7 @@ def test_unexpected_non_zero_exit_is_a_crash(tmp_path, relay):
 def test_kill_takes_the_whole_process_group(tmp_path, relay):
     async def scenario():
         server = make_server(tmp_path)
-        await server.start(update=False)
+        await server.start()
         await wait_for(lambda: (tmp_path / 'child.pid').exists() and server.status == 'started')
         child = int((tmp_path / 'child.pid').read_text())
         assert alive(child)
@@ -112,12 +124,12 @@ def test_kill_takes_the_whole_process_group(tmp_path, relay):
 def test_can_start_again_after_crash(tmp_path, relay):
     async def scenario():
         server = make_server(tmp_path)
-        await server.start(update=False)
+        await server.start()
         await wait_for(lambda: server.status == 'started')
         await server.send_command('crash')
         await wait_for(lambda: server.status == 'stopped' and not server.running)
 
-        await server.start(update=False)
+        await server.start()
         await wait_for(lambda: server.status == 'started')
         await server.kill()
 

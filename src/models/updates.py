@@ -20,7 +20,6 @@ class UpdateResultModel(BaseModel):
 @openapi.component()
 class UpdateStatus(BaseModel):
     runtime: str
-    supports_rollback: bool
     installed: dict[str, str | None]
     available: dict[str, str] | None
     pinned: dict[str, str]

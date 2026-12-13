@@ -96,17 +96,13 @@ class BedrockServer:
             logger.info(f'Server process exited with code {exit_code}')
             self.emit('server.stop', exit_code)
 
-    async def start(self, update: bool | None = None):
+    async def start(self):
         """
-        Start the server.
-
-        :param update: Whether to update the server before starting. Defaults to updates.auto_update_on_start.
+        Start the server. The runtime installs it if missing and applies the pins first; it never upgrades
+        on its own (see UpdateManager).
         """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
-            if update is None:
-                update = self.config.get('updates', {}).get('auto_update_on_start', True)
-
-            await self.runtime.prepare(update=update)
+            await self.runtime.prepare()
             await installation.ensure_unmined()
 
             prop_file = Properties()

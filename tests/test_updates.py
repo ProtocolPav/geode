@@ -16,12 +16,11 @@ BROKEN_SERVER = 'echo "Segmentation fault"; exit 3'
 class VersionedRuntime(ServerRuntime):
     """A stand-in for Endstone: its 'install' rewrites the server files; version 'broken' does not start."""
     name = 'versioned'
-    supports_rollback = True
     rollback_files = ('bedrock_server', 'version.txt', 'behavior_packs')
 
     def __init__(self, server_dir: Path, update: dict | None):
         super().__init__(server_dir)
-        self.installed = {'endstone': '1.0', 'endweave': '0.1'}
+        self.installed = {'endstone': '1.0'}
         self.update = update
         self.installs = []
         self.write_files('1.0')
@@ -32,7 +31,7 @@ class VersionedRuntime(ServerRuntime):
         (self.server_dir / 'behavior_packs').mkdir(exist_ok=True)
         (self.server_dir / 'behavior_packs' / 'vanilla.json').write_text(version)
 
-    async def prepare(self, update: bool) -> None:
+    async def prepare(self) -> None:
         pass
 
     def command(self) -> list[str]:
@@ -50,11 +49,19 @@ class VersionedRuntime(ServerRuntime):
     async def available_update(self):
         return self.update
 
+    def pinned_versions(self):
+        return {}
+
     async def install_versions(self, versions):
         self.installs.append(dict(versions))
         self.installed.update(versions)
         if 'endstone' in versions:
             self.write_files(versions['endstone'])  # like the launcher installing another BDS
+
+
+class ReinstallRuntime(VersionedRuntime):
+    """A stand-in for BDS: no snapshot, rollback reinstalls the previous version."""
+    rollback_files = ()
 
 
 @pytest.fixture
@@ -63,8 +70,8 @@ def setup(tmp_path, relay):
     server_dir.mkdir()
     (server_dir / 'server.properties').write_text('level-name=Test\n')
 
-    def make(update):
-        runtime = VersionedRuntime(server_dir, update)
+    def make(update, cls=VersionedRuntime):
+        runtime = cls(server_dir, update)
         server = BedrockServer(runtime)
         server.status = 'stopped'
         geode = SimpleNamespace(server=server, initiate_save=mock.AsyncMock())
@@ -112,15 +119,32 @@ def test_update_from_stopped(setup):
 
 def test_failed_start_rolls_back(setup):
     async def scenario():
-        manager, runtime, server = setup.make({'endstone': 'broken', 'endweave': '0.2'})
+        manager, runtime, server = setup.make({'endstone': 'broken'})
         result = await manager.apply()
         try:
             assert result.outcome == 'rolled_back', result.error
             assert 'did not start' in result.error
             # previous versions reinstalled, server files restored from the snapshot, world restored
-            assert runtime.installs == [{'endstone': 'broken', 'endweave': '0.2'}, {'endstone': '1.0', 'endweave': '0.1'}]
+            assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
             assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
             assert (setup.dir / 'behavior_packs' / 'vanilla.json').read_text() == '1.0'
+            setup.restoration.assert_called_once_with(result.backup)
+            assert server.status == 'started'
+        finally:
+            await finish(server)
+
+    asyncio.run(scenario())
+
+
+def test_runtime_without_snapshot_rolls_back_by_reinstalling(setup, tmp_path):
+    async def scenario():
+        manager, runtime, server = setup.make({'endstone': 'broken'}, ReinstallRuntime)
+        result = await manager.apply()
+        try:
+            assert result.outcome == 'rolled_back', result.error
+            assert not (tmp_path / 'snapshot').exists()
+            assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
+            assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
             setup.restoration.assert_called_once_with(result.backup)
             assert server.status == 'started'
         finally:
@@ -145,7 +169,7 @@ def test_failed_backup_changes_nothing(setup):
 def test_running_server_is_backed_up_live_then_stopped(setup):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': '2.0'})
-        await server.start(update=False)
+        await server.start()
         for _ in range(50):
             if server.status == 'started':
                 break

@@ -39,6 +39,22 @@ class UpdateResult:
     finished_at: datetime | None = None
 
 
+def is_mount(path: Path) -> bool:
+    """
+    Whether path is a mount point. os.path.ismount compares device IDs, which misses a bind mount from the same
+    filesystem (a named volume and a host folder on one Linux disk), so the kernel's mount table is checked too.
+    """
+    if os.path.ismount(path):
+        return True
+    try:
+        mountinfo = Path('/proc/self/mountinfo').read_text()
+    except OSError:
+        return False
+    # Field 5 is the mount point, with spaces and other special characters octal-escaped
+    mount_points = {line.split()[4].encode().decode('unicode_escape') for line in mountinfo.splitlines() if line}
+    return os.path.realpath(path) in mount_points
+
+
 def copy_tree(source: Path, target: Path) -> int:
     """
     Copy a folder, skipping mount points inside it: a pack bind-mounted into behavior_packs/ (as Amethyst often is)
@@ -51,7 +67,7 @@ def copy_tree(source: Path, target: Path) -> int:
             (target / item.name).symlink_to(os.readlink(item))
             files += 1
         elif item.is_dir():
-            if not os.path.ismount(item):
+            if not is_mount(item):
                 files += copy_tree(item, target / item.name)
         else:
             shutil.copy2(item, target / item.name)
@@ -64,7 +80,7 @@ def remove_tree(path: Path) -> None:
     for item in path.iterdir():
         if item.is_symlink() or not item.is_dir():
             item.unlink()
-        elif not os.path.ismount(item):
+        elif not is_mount(item):
             remove_tree(item)
     try:
         path.rmdir()

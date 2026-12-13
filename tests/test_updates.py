@@ -211,7 +211,7 @@ def test_snapshot_and_restore_never_touch_a_mounted_pack(setup, tmp_path):
     (mounted / 'manifest.json').write_text('host file')
     ismount = lambda p: os.fspath(p) == os.fspath(mounted)
 
-    with mock.patch('src.updates.os.path.ismount', side_effect=ismount):
+    with mock.patch('src.updates.is_mount', side_effect=ismount):
         manager._snapshot()
         assert not (tmp_path / 'snapshot' / 'behavior_packs' / 'amethyst').exists()
         assert (tmp_path / 'snapshot' / 'behavior_packs' / 'vanilla.json').exists()
@@ -221,3 +221,13 @@ def test_snapshot_and_restore_never_touch_a_mounted_pack(setup, tmp_path):
 
     assert (mounted / 'manifest.json').read_text() == 'host file'
     assert (setup.dir / 'behavior_packs' / 'vanilla.json').read_text() == '1.0'
+
+
+def test_is_mount_reads_the_kernel_mount_table(tmp_path):
+    from src.updates import is_mount
+    bind = tmp_path / 'with space'
+    bind.mkdir()
+    table = f'36 35 98:0 /pack {str(bind).replace(" ", chr(92) + "040")} rw - ext4 /dev/sda1 rw\n'
+    with mock.patch('src.updates.Path.read_text', return_value=table):
+        assert is_mount(bind)  # same filesystem, so os.path.ismount alone would miss it
+        assert not is_mount(tmp_path)

@@ -26,6 +26,18 @@ class BackupHandler:
 
         self.backup_date = datetime.now()
 
+    @classmethod
+    def from_disk(cls, level_name: str) -> 'BackupHandler':
+        """
+        A backup of the world as it is on disk, for when the server is stopped and its files are consistent
+        (a running server needs save hold / save query instead).
+        """
+        world = Path('../server/worlds/') / level_name
+        file_list = tuple((str(f.relative_to(world.parent)), f.stat().st_size) for f in world.rglob('*') if f.is_file())
+        if not file_list:
+            raise FileNotFoundError(f'No world files found in {world}')
+        return cls(file_list, level_name)
+
     def __copy_files_to_dir(self, dst: Path) -> Path:
         """
         Copies files to the specified destination directory.
@@ -89,13 +101,14 @@ class BackupHandler:
 
         return destination
 
-    def __upload_to_cloud(self, src: Path, file_path: Path):
+    def __upload_to_cloud(self, src: Path, file_path: Path) -> str:
         backup_type = self._determine_backup_type()
         destination_file_path = self._build_destination_path(backup_type, src, file_path)
         
         logger.info(f'Uploading {file_path} to {destination_file_path}')
         self.cloud_service.upload_backup(self.bucket_name, file_path, destination_file_path)
         logger.info(f'{Colors.GREEN}Backup uploaded successfully!{Colors.END}')
+        return destination_file_path
 
     def _determine_backup_type(self) -> str:
         """
@@ -186,14 +199,17 @@ class BackupHandler:
         except Exception as e:
             logger.error(f'Map update failed: {e.__class__.__name__} - {str(e)}')
 
-    async def backup(self):
+    async def backup(self) -> str:
+        """
+        Back up the world and return the backup's path, as RestorationHandler takes it.
+        """
         with tempfile.TemporaryDirectory(dir=self.backup_path) as temp_dir:
             temp_dir_path = Path(temp_dir)
 
             await asyncio.to_thread(self.__copy_files_to_dir, temp_dir_path)
             await asyncio.to_thread(self.__copy_extra_files, temp_dir_path)
             zip_file_name = await asyncio.to_thread(self.__zip_files, temp_dir_path)
-            await asyncio.to_thread(self.__upload_to_cloud, temp_dir_path, zip_file_name)
+            return await asyncio.to_thread(self.__upload_to_cloud, temp_dir_path, zip_file_name)
 
     async def map_update(self):
         with tempfile.TemporaryDirectory(dir=self.backup_path) as temp_dir:

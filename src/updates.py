@@ -1,4 +1,5 @@
 import asyncio
+import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -36,6 +37,39 @@ class UpdateResult:
     backup: str | None = None
     error: str | None = None
     finished_at: datetime | None = None
+
+
+def copy_tree(source: Path, target: Path) -> int:
+    """
+    Copy a folder, skipping mount points inside it: a pack bind-mounted into behavior_packs/ (as Amethyst often is)
+    belongs to the host, is not the runtime's to snapshot, and must not be written to on restore.
+    """
+    target.mkdir(parents=True, exist_ok=True)
+    files = 0
+    for item in source.iterdir():
+        if item.is_symlink():
+            (target / item.name).symlink_to(os.readlink(item))
+            files += 1
+        elif item.is_dir():
+            if not os.path.ismount(item):
+                files += copy_tree(item, target / item.name)
+        else:
+            shutil.copy2(item, target / item.name)
+            files += 1
+    return files
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a folder's contents but never descend into a mount point, and keep any folder that holds one."""
+    for item in path.iterdir():
+        if item.is_symlink() or not item.is_dir():
+            item.unlink()
+        elif not os.path.ismount(item):
+            remove_tree(item)
+    try:
+        path.rmdir()
+    except OSError:
+        pass  # holds a mount point
 
 
 class UpdateManager:
@@ -211,8 +245,7 @@ class UpdateManager:
             source = self.runtime.server_dir / name
             start = time.monotonic()
             if source.is_dir():
-                shutil.copytree(source, self.snapshot_dir / name, symlinks=True)
-                files = sum(1 for f in source.rglob('*') if f.is_file())
+                files = copy_tree(source, self.snapshot_dir / name)
             elif source.exists():
                 shutil.copy2(source, self.snapshot_dir / name)
                 files = 1
@@ -226,12 +259,12 @@ class UpdateManager:
             target = self.runtime.server_dir / name
 
             if target.is_dir():
-                shutil.rmtree(target)
+                remove_tree(target)
             elif target.exists():
                 target.unlink()
 
             if source.is_dir():
-                shutil.copytree(source, target, symlinks=True)
+                copy_tree(source, target)
             elif source.exists():
                 shutil.copy2(source, target)
 

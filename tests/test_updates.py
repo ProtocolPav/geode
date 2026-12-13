@@ -1,3 +1,4 @@
+import os
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
@@ -200,3 +201,23 @@ def test_one_update_at_a_time(setup):
                 await manager.apply()
 
     asyncio.run(scenario())
+
+
+def test_snapshot_and_restore_never_touch_a_mounted_pack(setup, tmp_path):
+    """A pack bind-mounted into behavior_packs/ (as Amethyst is in docker compose) belongs to the host."""
+    manager, runtime, server = setup.make(None)
+    mounted = setup.dir / 'behavior_packs' / 'amethyst'
+    mounted.mkdir()
+    (mounted / 'manifest.json').write_text('host file')
+    ismount = lambda p: os.fspath(p) == os.fspath(mounted)
+
+    with mock.patch('src.updates.os.path.ismount', side_effect=ismount):
+        manager._snapshot()
+        assert not (tmp_path / 'snapshot' / 'behavior_packs' / 'amethyst').exists()
+        assert (tmp_path / 'snapshot' / 'behavior_packs' / 'vanilla.json').exists()
+
+        runtime.write_files('2.0')
+        manager._restore_snapshot()
+
+    assert (mounted / 'manifest.json').read_text() == 'host file'
+    assert (setup.dir / 'behavior_packs' / 'vanilla.json').read_text() == '1.0'

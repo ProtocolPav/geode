@@ -31,7 +31,12 @@ nexuscore-client = { workspace = true }
 [dependency-groups]
 dev = [
     "openapi-python-client>=0.29.0",
+    "pytest>=8.3",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["hatchling"]

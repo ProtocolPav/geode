@@ -1,3 +1,10 @@
+# Server Runtime Configuration
+server:
+  runtime: bds # bds: plain Bedrock Dedicated Server. endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone)
+  endstone:
+    version: "0.11.17" # Pinned Endstone release. Endstone installs the BDS version it supports. null installs the latest
+    path: /endstone # Endstone's virtual environment. Mount a volume here so it survives image rebuilds
+
 # Backup Configuration
 backup:
   enabled: true

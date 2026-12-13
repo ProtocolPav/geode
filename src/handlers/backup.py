@@ -62,6 +62,9 @@ class BackupHandler:
                 self.server_path / Path('config/default/permissions.json'),
                 self.server_path / Path('config/default/variables.json'),
                 self.server_path / Path('config/default/secrets.json'),
+                # Endstone; skipped when missing
+                self.server_path / Path('endstone.toml'),
+                self.server_path / Path('plugins'),
             ]
 
             extra_files = extra_files + server_files

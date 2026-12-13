@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Literal, Optional
 
 import httpx
@@ -24,9 +23,7 @@ class RelayHandler:
         ))
 
     @classmethod
-    async def relay_start(cls, client: AuthenticatedClient):
-        version_file = Path('../server/version.geode')
-        version = version_file.read_text()
+    async def relay_start(cls, client: AuthenticatedClient, version: str):
         await cls._relay(client,
                          RelayModelType.START,
                         "Server Start",

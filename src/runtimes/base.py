@@ -18,6 +18,9 @@ class ServerRuntime(ABC):
     # install_versions() can reinstall an earlier version by itself.
     rollback_files: tuple[str, ...] = ()
 
+    # Whether the runtime loads Python plugins (extensions of kind "plugin")
+    supports_plugins: bool = False
+
     def __init__(self, server_dir: Path = SERVER_DIR):
         self.server_dir = server_dir
 
@@ -59,3 +62,17 @@ class ServerRuntime(ABC):
     @abstractmethod
     async def install_versions(self, versions: dict[str, str]) -> None:
         """Install exactly these versions, newer or older."""
+
+    async def plugins(self) -> list[dict]:
+        """
+        Installed plugin packages: [{'distribution', 'version', 'plugins': [plugin names]}]. Empty when the runtime
+        has no plugins.
+        """
+        return []
+
+    async def change_plugins(self, install: list[str], uninstall: list[str]) -> None:
+        """
+        Install requirements (e.g. "endstone-endweave==0.7.0" or a wheel URL) and uninstall distributions, keeping
+        the runtime's own version, then check that everything installed is compatible. Raises on a conflict.
+        """
+        raise NotImplementedError(f'The {self.name} runtime does not load plugins')

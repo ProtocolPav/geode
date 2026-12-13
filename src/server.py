@@ -3,6 +3,7 @@ import asyncio
 import os
 import platform
 import signal
+import time
 from datetime import datetime
 
 import demoji
@@ -13,6 +14,8 @@ from src.api_client import ManagedAPIClient
 from typing_extensions import Literal
 
 from src import installation
+from src.extensions import ExtensionManager
+from src.models.settings import server_settings
 from src.runtimes import ServerRuntime, get_runtime
 
 from sanic.log import logger, Colors
@@ -40,13 +43,18 @@ class BedrockServer:
     runtime: ServerRuntime
     properties: dict[str, str]
     start_time: datetime | None = None
+    started_at: float | None = None  # time.monotonic() when the server last reported started
+    STARTUP_LOG_AFTER_START = 60  # Seconds of output kept after "started": plugins are enabled just after it
+    STARTUP_LOG_MAX = 20000
 
-    def __init__(self, runtime: ServerRuntime | None = None):
+    def __init__(self, runtime: ServerRuntime | None = None, extensions: ExtensionManager | None = None):
         if platform.system().lower() != 'linux' or platform.machine().lower() != 'x86_64':
             raise OSError('Geode only supports x86_64 Debian-based Linux distributions, we advise you to run Geode via Docker.')
 
         self.runtime = runtime or get_runtime(self.config)
+        self.extensions = extensions or ExtensionManager(server_settings(self.config).extensions, self.runtime)
         self.__process = None
+        self.startup_log: list[str] = []
 
         self.parsers = default_parsers()
 
@@ -73,7 +81,11 @@ class BedrockServer:
 
             line = self.runtime.message(raw.decode(errors='replace').rstrip())
 
+            self.__record_startup(line)
+
             parsed = parse_line(self.parsers, line, self.status)
+            if parsed and parsed.name == 'server.start':
+                self.started_at = time.monotonic()
             if parsed:
                 self.emit(parsed.name, line, *parsed.args)
 
@@ -81,6 +93,16 @@ class BedrockServer:
                 logger.info(line)
             elif parsed and parsed.propagate:
                 logger.info(f'{Colors.YELLOW}{line}{Colors.END}')
+
+    def __record_startup(self, line: str):
+        """Keep the output from the process start until shortly after "started", for the extension load check."""
+        if len(self.startup_log) >= self.STARTUP_LOG_MAX:
+            return
+        if self.started_at is None or time.monotonic() - self.started_at < self.STARTUP_LOG_AFTER_START:
+            self.startup_log.append(line)
+
+    def startup_log_complete(self) -> bool:
+        return self.started_at is not None and time.monotonic() - self.started_at >= self.STARTUP_LOG_AFTER_START
 
     async def __watch_exit(self):
         """
@@ -103,6 +125,7 @@ class BedrockServer:
         """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
             await self.runtime.prepare()
+            await self.extensions.prepare()
             await installation.ensure_unmined()
 
             prop_file = Properties()
@@ -113,6 +136,8 @@ class BedrockServer:
                 logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
 
             self._stopping = False
+            self.startup_log = []
+            self.started_at = None
             # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
             # stderr goes into stdout so an unread pipe can never fill up and block the server.
             self.__process = await asyncio.subprocess.create_subprocess_exec(

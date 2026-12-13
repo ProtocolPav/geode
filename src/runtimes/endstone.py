@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import asyncio
+import json
 
 import httpx
 from packaging.version import Version
@@ -39,6 +40,17 @@ def minecraft_key(version: str) -> tuple[int, ...]:
     return tuple(parts[:2] if parts and parts[0] >= 26 else parts[:3])
 
 
+# Prints the installed distributions that provide Endstone plugins (entry point group "endstone")
+PLUGINS_SCRIPT = """
+import json, importlib.metadata as m
+found = {}
+for d in m.distributions():
+    names = [e.name for e in d.entry_points if e.group == 'endstone']
+    if names:
+        found[d.metadata['Name']] = {'distribution': d.metadata['Name'], 'version': d.version, 'plugins': names}
+print(json.dumps(list(found.values())))
+"""
+
 class EndstoneRuntime(ServerRuntime):
     """
     BDS run through Endstone's launcher. Endstone lives in its own virtual environment (settings.path),
@@ -48,6 +60,7 @@ class EndstoneRuntime(ServerRuntime):
     """
     name = 'endstone'
     rollback_files = BDS_FILES
+    supports_plugins = True
 
     def __init__(self, settings: EndstoneSettings, server_dir: Path = SERVER_DIR):
         super().__init__(server_dir)
@@ -123,6 +136,27 @@ class EndstoneRuntime(ServerRuntime):
 
         latest = await self.latest_release()
         return {'endstone': latest} if Version(latest) > Version(installed) else None
+
+    async def plugins(self) -> list[dict]:
+        if not self.python.exists():
+            return []
+        output = await self._check(str(self.python), '-c', PLUGINS_SCRIPT)
+        return json.loads(output.splitlines()[-1])
+
+    async def change_plugins(self, install: list[str], uninstall: list[str]) -> None:
+        uv = shutil.which('uv')
+        if uv is None or not self.python.exists():
+            raise RuntimeError('Endstone must be installed before its plugins')
+
+        if uninstall:
+            logger.info(f'Removing {", ".join(uninstall)} from Endstone...')
+            await self._check(uv, 'pip', 'uninstall', '--python', str(self.python), *uninstall)
+        if install:
+            # Endstone stays at its version: a plugin that needs another one fails here, before anything starts
+            endstone = f'endstone=={await self.installed_endstone()}'
+            logger.info(f'Installing {", ".join(install)} into Endstone...')
+            await self._check(uv, 'pip', 'install', '--python', str(self.python), endstone, *install)
+        await self._check(uv, 'pip', 'check', '--python', str(self.python))
 
     async def supported_minecraft(self) -> str:
         return await self._check(str(self.python), '-c', 'import endstone; print(endstone.__minecraft_version__)')

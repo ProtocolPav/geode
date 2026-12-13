@@ -16,7 +16,7 @@ def geode():
     g.server.status = 'started'
     g.updates.apply = mock.AsyncMock()
     g.server.online_players = mock.AsyncMock(return_value=[])
-    g.server.runtime.available_update = mock.AsyncMock(return_value={'minecraft': '1.26.80.1'})
+    g.updates.available_update = mock.AsyncMock(return_value={'minecraft': '1.26.80.1'})
     return g
 
 
@@ -48,7 +48,7 @@ def test_updates_after_twenty_empty_minutes(geode):
 
 def test_no_update_available(geode):
     geode.empty_since = datetime.now() - timedelta(minutes=21)
-    geode.server.runtime.available_update.return_value = None
+    geode.updates.available_update.return_value = None
     run(geode.update_if_empty_loop())
     geode.updates.apply.assert_not_called()
 
@@ -83,12 +83,12 @@ def test_start_applies_a_pending_update_through_the_manager(starting):
 def test_start_without_auto_update_only_starts(starting):
     starting.config['updates']['auto_update_on_start'] = False
     run(starting.start_server())
-    starting.server.runtime.available_update.assert_not_called()
+    starting.updates.available_update.assert_not_called()
     starting.server.start.assert_called_once()
 
 
 def test_start_still_starts_when_the_update_check_fails(starting):
-    starting.server.runtime.available_update.side_effect = OSError('offline')
+    starting.updates.available_update.side_effect = OSError('offline')
     run(starting.start_server())
     starting.server.start.assert_called_once()
 

@@ -109,9 +109,17 @@ class BedrockServer:
             elif parsed_line and propagate_line:
                 logger.info(f'{Colors.YELLOW}{line}{Colors.END}')
 
-    async def start(self):
+    async def start(self, update: bool | None = None):
+        """
+        Start the server.
+
+        :param update: Whether to update the server before starting. Defaults to updates.auto_update_on_start.
+        """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
-            await installation.check_for_updates()
+            if update is None:
+                update = self.config.get('updates', {}).get('auto_update_on_start', True)
+
+            await installation.check_for_updates(update_server=update)
 
             prop_file = Properties()
             prop_file.load(open('../server/server.properties', 'rb'))

@@ -1,8 +1,9 @@
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from typing_extensions import Literal
 
+from src import installation
 from src.handlers.loop import LoopHandler
 from src.handlers.restoration import RestorationHandler
 from src.models.messages import DiscordMessage, Message
@@ -10,6 +11,10 @@ from src.server import BedrockServer
 from src.handlers.config import ConfigHandler
 
 from sanic.log import logger, Colors
+
+EMPTY_CHECK_INTERVAL = 300  # seconds between checks for an empty server
+EMPTY_UPDATE_AFTER = timedelta(minutes=20)  # how long the server must be empty before updating
+
 
 class Geode:
     config: ConfigHandler = ConfigHandler()
@@ -24,6 +29,10 @@ class Geode:
 
         logger.info(f'Running Geode {Colors.PURPLE}{self.version}{Colors.END}')
         self.server = server
+        self.empty_since: datetime | None = None
+
+        if self.config.get('updates', {}).get('auto_update_if_empty', False):
+            self.looper.add_loop(Geode.update_if_empty_loop, 'Update If Empty Loop', EMPTY_CHECK_INTERVAL, 120)
 
     async def schedule_message(self, message: Message):
         async def send(geode: Geode):
@@ -43,6 +52,50 @@ class Geode:
             await asyncio.sleep(1)
 
         await self.server.start()
+
+    async def update_server(self):
+        """
+        Back up the world, stop the server, install the latest version and start it again.
+        """
+        logger.info('Backing up before updating...')
+        await self.initiate_save('backup')
+
+        while self.server.status != 'started':
+            await asyncio.sleep(1)
+
+        logger.info('Backup complete. Stopping server to update...')
+        await self.server.stop()
+
+        while self.server.status != 'stopped':
+            await asyncio.sleep(1)
+
+        await self.server.start(update=True)
+
+    async def update_if_empty_loop(self):
+        """
+        Applies an available update once nobody has been online for EMPTY_UPDATE_AFTER.
+        """
+        if self.server.status != 'started':
+            self.empty_since = None
+            return
+
+        if await self.server.online_players():
+            self.empty_since = None
+            return
+
+        now = datetime.now()
+        if self.empty_since is None:
+            self.empty_since = now
+            return
+
+        if now - self.empty_since < EMPTY_UPDATE_AFTER:
+            return
+
+        version = await installation.available_update()
+        if version:
+            logger.info(f'Server has been empty since {self.empty_since:%H:%M}. Updating to {Colors.YELLOW}{version}{Colors.END}')
+            self.empty_since = None
+            await self.update_server()
 
     async def initiate_save(self, save_type: Literal['backup', 'map_update']):
         if self.server.status != 'started':

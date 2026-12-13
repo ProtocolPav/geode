@@ -14,36 +14,72 @@ def copy_if_not_exists(src, dst):
         shutil.copy2(src, dst)
 
 
-async def check_for_updates():
-    server_dir = Path('../server/')
-    server_dir.mkdir(parents=True, exist_ok=True)
+SERVER_DIR = Path('../server/')
+VERSIONS_URL = "https://raw.githubusercontent.com/Bedrock-OSS/BDS-Versions/main/versions.json"
+
+
+def _platform() -> str:
+    plat = platform.system().lower()
+    if plat not in ['linux']:
+        raise OSError('Geode only supports Debian-based Linux distributions, we advise you to run Geode via Docker.')
+    return plat
+
+
+def installed_version() -> str | None:
+    version_file = SERVER_DIR / 'version.geode'
+    return version_file.read_text().strip() if version_file.exists() else None
+
+
+def is_installed() -> bool:
+    return (SERVER_DIR / 'bedrock_server').exists()
+
+
+async def latest_version(client: httpx.AsyncClient) -> str:
+    latest = await client.get(VERSIONS_URL)
+    latest.raise_for_status()
+    return latest.json()[_platform()]['stable']
+
+
+async def available_update() -> str | None:
+    """
+    Returns the newest Bedrock Server version if it differs from the installed one, otherwise None.
+    """
+    async with httpx.AsyncClient() as client:
+        version = await latest_version(client)
+
+    return version if version != installed_version() else None
+
+
+async def check_for_updates(update_server: bool = True):
+    """
+    Makes sure the Bedrock Server and Unmined CLI are installed.
+
+    :param update_server: Whether to update an existing Bedrock Server to the latest version.
+                          A missing server is always installed.
+    """
+    SERVER_DIR.mkdir(parents=True, exist_ok=True)
     unmined_dir = Path('../unmined/')
     unmined_executable = unmined_dir / 'unmined-cli'
 
-    plat = platform.system().lower()
-
-    if plat not in ['linux']:
-        raise OSError('Geode only supports Debian-based Linux distributions, we advise you to run Geode via Docker.')
-    logger.info(f'Checking for updates...')
+    plat = _platform()
     logger.debug(f'Platform: {plat}')
 
-    client = httpx.AsyncClient()
-    latest = await client.get("https://raw.githubusercontent.com/Bedrock-OSS/BDS-Versions/main/versions.json")
-    version = latest.json()[plat]['stable']
-    should_install = True
+    async with httpx.AsyncClient() as client:
+        if update_server or not is_installed():
+            logger.info(f'Checking for updates...')
+            version = await latest_version(client)
 
-    if (server_dir/'version.geode').exists() and (server_dir/'version.geode').read_text() == version:
-        should_install = False
+            if version != installed_version() or not is_installed():
+                await install(plat, version, client, SERVER_DIR)
 
-    if should_install:
-        await install(plat, version, client, server_dir)
+            logger.info('Server is up to date!')
+        else:
+            logger.info('Skipping server update check (updates.auto_update_on_start is off)')
 
-    if unmined_executable.exists():
-        logger.debug('Unmined CLI already installed')
-    else:
-        await install_unmined(client, unmined_dir)
-
-    logger.info('Server is up to date!')
+        if unmined_executable.exists():
+            logger.debug('Unmined CLI already installed')
+        else:
+            await install_unmined(client, unmined_dir)
 
 async def install(plat: str, version: str, client: httpx.AsyncClient, server_dir: Path):
     data_url = f"https://raw.githubusercontent.com/Bedrock-OSS/BDS-Versions/main/{plat}/{version}.json"

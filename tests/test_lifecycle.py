@@ -112,6 +112,9 @@ def test_kill_takes_the_whole_process_group(tmp_path, relay):
         await wait_for(lambda: (tmp_path / 'child.pid').exists() and server.status == 'started')
         child = int((tmp_path / 'child.pid').read_text())
         assert alive(child)
+        # Its own process group, but Geode's session: BDS stops itself when started in a new session
+        assert os.getpgid(child) == os.getpgid(server.runtime_pid) != os.getpgid(0)
+        assert os.getsid(child) == os.getsid(0)
 
         await server.kill()
         assert server.status == 'stopped'

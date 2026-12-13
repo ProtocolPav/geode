@@ -117,6 +117,8 @@ class BedrockServer:
 
             self._stopping = False
             # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
+            # Only the group, not a new session (start_new_session): in its own session BDS shut itself down
+            # right after "Server started.".
             # stderr goes into stdout so an unread pipe can never fill up and block the server.
             self.__process = await asyncio.subprocess.create_subprocess_exec(
                 *self.runtime.command(),
@@ -126,7 +128,7 @@ class BedrockServer:
                 limit= 1024 * 512,
                 cwd=self.runtime.server_dir,
                 env=self.runtime.env(),
-                start_new_session=True)
+                process_group=0)
             logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
 
             self.start_time = datetime.now()
@@ -166,6 +168,10 @@ class BedrockServer:
     @property
     def version(self) -> str:
         return self.runtime.version() or 'unknown'
+
+    @property
+    def runtime_pid(self) -> int | None:
+        return self.__process.pid if self.__process else None
 
     @property
     def running(self) -> bool:

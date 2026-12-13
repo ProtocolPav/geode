@@ -9,7 +9,7 @@ import httpx
 from jproperties import Properties
 from sanic import InternalServerError
 from src.api_client import ManagedAPIClient
-from typing_extensions import Literal, Optional
+from typing_extensions import Literal
 
 from src import installation
 from pathlib import Path
@@ -24,8 +24,7 @@ from src.models import EventParser
 from pyventus.events import EventLinker, AsyncIOEventEmitter
 
 from nexuscore.api.guilds import get_online_members_v1_guilds_me_online_get, create_connection_v1_guilds_me_connection_post
-from nexuscore.api.users import lookup_user_v1_guilds_me_users_lookup_get, partial_update_user_v1_guilds_me_users_thorny_id_patch
-from nexuscore.models import ConnectionIn, ConnectionInType, UserUpdate
+from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
@@ -39,7 +38,6 @@ class BedrockServer:
     properties: dict[str, str]
     start_time: datetime
     version: str
-    online: list[str] = []
 
     def __init__(self):
         if platform.system().lower() == 'linux' and platform.machine().lower() == 'x86_64':
@@ -49,12 +47,8 @@ class BedrockServer:
 
         self.__process = None
 
+        # Player events (joins, leaves, chat) belong to Amethyst. Geode only parses lifecycle and backup lines.
         self.parsers = [
-            # Player Events
-            EventParser('player.connect', re.compile(r'Player connected: (.*), xuid: ([0-9]+)', re.IGNORECASE)),
-            EventParser('player.spawn', re.compile(r'Player Spawned: (.*?)\s+xuid: (\d+)(?:, pfid: ([a-z0-9]+))?', re.IGNORECASE)),
-            EventParser('player.disconnect', re.compile(r'Player disconnected: (.*), xuid: ([0-9]+)(?:, pfid: ([a-z0-9]+))?', re.IGNORECASE)),
-
             # Server Events
             EventParser('server.start', re.compile(r'^Server started', re.IGNORECASE)),
             EventParser('server.stop', re.compile(r'^Quit correctly', re.IGNORECASE)),
@@ -162,11 +156,22 @@ class BedrockServer:
 
         self.status = 'stopped'
 
+    @property
+    def running(self) -> bool:
+        return self.__process is not None and self.__process.returncode is None
+
+    async def online_players(self) -> list[OnlineMember]:
+        """
+        The players Nexuscore considers online. Amethyst reports joins and leaves to Nexuscore,
+        so this is the source of truth for who is on the server.
+        """
+        return await get_online_members_v1_guilds_me_online_get.asyncio(client=await self.api.get()) or []
+
     async def disconnect_all(self):
         sent_successfully = False
         while not sent_successfully:
             try:
-                online = await get_online_members_v1_guilds_me_online_get.asyncio(client=await self.api.get())
+                online = await self.online_players()
 
                 logger.info(f"Disconnecting all Online Players: {len(online)}")
                 for user in online:
@@ -191,7 +196,6 @@ class BedrockServer:
         :param line: The console log line where the event occurs
         """
         self.status = 'started'
-        self.online = []
 
         await RelayHandler.relay_start(await self.api.get())
         await self.disconnect_all()
@@ -211,7 +215,6 @@ class BedrockServer:
         self.__process.terminate()
 
         await RelayHandler.relay_stop(await self.api.get())
-        self.online = []
         await self.disconnect_all()
         # Clean up pending tasks, like the server output, etc.
         # Log to all the correct locations
@@ -239,51 +242,6 @@ class BedrockServer:
         version_file.write_text(version)
 
         self.version = version
-
-    @events.on('player.connect')
-    async def on_player_connect(self, line: str, gamertag: str, xuid: Optional[str]):
-        """
-        When a player connects to the server. This doesn't mean the player has spawned in the world.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the connected player
-        :param xuid: The xuid of the connected player. Can be None.
-        """
-        self.online.append(gamertag)
-
-        if xuid:
-            user = await lookup_user_v1_guilds_me_users_lookup_get.asyncio_detailed(client=await self.api.get(), whitelist=gamertag)
-
-            if user.status_code == 200:
-                await partial_update_user_v1_guilds_me_users_thorny_id_patch.asyncio(
-                    user.parsed.thorny_id,
-                    client=await self.api.get(),
-                    body=UserUpdate(xuid=xuid)
-                )
-
-    @events.on('player.spawn')
-    async def on_player_spawn(self, line: str, gamertag: str, xuid: Optional[str], pfid: Optional[str]):
-        """
-        When a player spawns in the world, after they have connected.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the player
-        :param xuid: The xuid of the player. Can be None.
-        :param pfid: The pfid of the player. Can be None.
-        """
-        ...
-
-    @events.on('player.disconnect')
-    async def on_player_disconnect(self, line: str, gamertag: str, xuid: Optional[str], pfid: Optional[str]):
-        """
-        When a player disconnects from the server.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the player
-        :param xuid: The xuid of the player. Can be None.
-        :param pfid: The pfid of the player. Can be None.
-        """
-        self.online.remove(gamertag)
 
     @events.on('backup.hold')
     async def on_backup_hold(self, line: str):
@@ -315,8 +273,11 @@ class BedrockServer:
     async def on_preemption(self):
         await RelayHandler.relay_preemption(await self.api.get())
 
-        for player in self.online:
-            await self.send_command(f'kick "{player}" by §l§uGeode§r due to server preemption')
+        try:
+            for player in await self.online_players():
+                await self.send_command(f'kick "{player.whitelist}" by §l§uGeode§r due to server preemption')
+        except Exception as e:
+            logger.error(f'Could not kick online players before preemption: {e}')
 
         await self.stop()
 
@@ -331,7 +292,7 @@ class BedrockServer:
         header = " "
         await self.send_command(f'tellraw @a {{"rawtext": [{{"text": "{header}{processed_message}"}}]}}')
 
-        if len(self.online) > 0:
+        if await self.online_players():
             await RelayHandler.relay_message(await self.api.get(), content)
 
     @events.on('broadcast.announcement')

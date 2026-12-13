@@ -33,7 +33,7 @@ class Geode:
         self.looper.add_loop(send, f'Message {message_id}', message.interval_seconds, repetitions=message.repetitions)
 
     async def relay_discord_message(self, message: DiscordMessage):
-        if len(self.server.online) > 0:
+        if self.server.running:
             self.server.emit(f'broadcast.discord', sender=message.sender, content=message.content)
 
     async def restart_server(self):

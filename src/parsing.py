@@ -23,7 +23,6 @@ def default_parsers() -> list[EventParser]:
         EventParser('server.stop', re.compile(r'^Exiting program', re.IGNORECASE)),
         EventParser('server.crash', re.compile(r'^Killed', re.IGNORECASE)),
         EventParser('server.crash', re.compile(r'^Crash', re.IGNORECASE)),
-        EventParser('server.version', re.compile(r'^Version:?\s*(\d+\.\d+\.\d+\.\d+)$', re.IGNORECASE)),
 
         # Backup Events
         EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE)),

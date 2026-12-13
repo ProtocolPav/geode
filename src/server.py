@@ -11,7 +11,7 @@ from src.api_client import ManagedAPIClient
 from typing_extensions import Literal
 
 from src import installation
-from pathlib import Path
+from src.runtimes import ServerRuntime, get_runtime
 
 from sanic.log import logger, Colors
 
@@ -33,17 +33,15 @@ class BedrockServer:
     api: ManagedAPIClient = ManagedAPIClient()
     events: EventLinker = EventLinker
     status: Literal['stopped', 'started', 'backup', 'map_update'] = 'stopped'
-    executable: str
+    runtime: ServerRuntime
     properties: dict[str, str]
-    start_time: datetime
-    version: str
+    start_time: datetime | None = None
 
-    def __init__(self):
-        if platform.system().lower() == 'linux' and platform.machine().lower() == 'x86_64':
-            self.executable = './bedrock_server'
-        else:
+    def __init__(self, runtime: ServerRuntime | None = None):
+        if platform.system().lower() != 'linux' or platform.machine().lower() != 'x86_64':
             raise OSError('Geode only supports x86_64 Debian-based Linux distributions, we advise you to run Geode via Docker.')
 
+        self.runtime = runtime or get_runtime(self.config)
         self.__process = None
 
         self.parsers = default_parsers()
@@ -65,8 +63,7 @@ class BedrockServer:
         Processes the Minecraft BDS output and fires any events
         """
         while True:
-            line = (await self.__process.stdout.readline()).decode().rstrip()
-            line = '] '.join(line.split('] ')[1:]) if line.split('] ')[1:] else line
+            line = self.runtime.message((await self.__process.stdout.readline()).decode().rstrip())
 
             parsed = parse_line(self.parsers, line)
             if parsed:
@@ -87,22 +84,25 @@ class BedrockServer:
             if update is None:
                 update = self.config.get('updates', {}).get('auto_update_on_start', True)
 
-            await installation.check_for_updates(update_server=update)
+            await self.runtime.prepare(update=update)
+            await installation.ensure_unmined()
 
             prop_file = Properties()
-            prop_file.load(open('../server/server.properties', 'rb'))
+            with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
+                prop_file.load(file)
             self.properties = prop_file.properties
             for prop, val in self.properties.items():
                 logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
 
             self.__process = await asyncio.subprocess.create_subprocess_exec(
-                program=self.executable,
+                *self.runtime.command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 limit= 1024 * 512,
-                cwd='../server/')
-            logger.debug(f'Created Bedrock Server process with PID{self.__process.pid}')
+                cwd=self.runtime.server_dir,
+                env=self.runtime.env())
+            logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
 
             self.start_time = datetime.now()
 
@@ -131,6 +131,10 @@ class BedrockServer:
         await self.__process.wait()
 
         self.status = 'stopped'
+
+    @property
+    def version(self) -> str:
+        return self.runtime.version() or 'unknown'
 
     @property
     def running(self) -> bool:
@@ -173,7 +177,7 @@ class BedrockServer:
         """
         self.status = 'started'
 
-        await RelayHandler.relay_start(await self.api.get())
+        await RelayHandler.relay_start(await self.api.get(), self.version)
         await self.disconnect_all()
 
     @events.on('server.stop')
@@ -205,19 +209,6 @@ class BedrockServer:
         await self.on_server_stop(line)
 
         await RelayHandler.relay_crash(await self.api.get())
-
-    @events.on('server.version')
-    async def on_server_version(self, line: str, version: str):
-        """
-        When the server version is detected by the console.
-
-        :param line: The console log line where the event occurs
-        :param version: The version found
-        """
-        version_file = Path('../server/version.geode')
-        version_file.write_text(version)
-
-        self.version = version
 
     @events.on('backup.hold')
     async def on_backup_hold(self, line: str):

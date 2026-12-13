@@ -1,19 +1,16 @@
 from pathlib import Path
 
 from src.parsing import default_parsers, parse_line
+from src.runtimes.bds import BdsRuntime
 
 FIXTURES = Path(__file__).parent / 'fixtures'
-
-
-def bds_message(raw: str) -> str:
-    return '] '.join(raw.split('] ')[1:]) if raw.split('] ')[1:] else raw
 
 
 def events(log: str) -> list[tuple[str, tuple]]:
     parsers = default_parsers()
     found = []
     for raw in (FIXTURES / log).read_text().splitlines():
-        parsed = parse_line(parsers, bds_message(raw))
+        parsed = parse_line(parsers, BdsRuntime().message(raw))
         if parsed:
             found.append((parsed.name, parsed.args))
     return found
@@ -21,11 +18,7 @@ def events(log: str) -> list[tuple[str, tuple]]:
 
 def test_bds_log_events_in_order():
     names = [name for name, _ in events('bds.log')]
-    assert names == ['server.version', 'server.start', 'backup.hold', 'backup.query', 'backup.resume', 'server.stop']
-
-
-def test_bds_version():
-    assert ('server.version', ('1.26.70.3',)) in events('bds.log')
+    assert names == ['server.start', 'backup.hold', 'backup.query', 'backup.resume', 'server.stop']
 
 
 def test_backup_query_file_list():

@@ -3,7 +3,6 @@ from datetime import datetime, timedelta
 
 from typing_extensions import Literal
 
-from src import installation
 from src.handlers.loop import LoopHandler
 from src.handlers.restoration import RestorationHandler
 from src.models.messages import DiscordMessage, Message
@@ -91,7 +90,7 @@ class Geode:
         if now - self.empty_since < EMPTY_UPDATE_AFTER:
             return
 
-        version = await installation.available_update()
+        version = await self.server.runtime.available_update()
         if version:
             logger.info(f'Server has been empty since {self.empty_since:%H:%M}. Updating to {Colors.YELLOW}{version}{Colors.END}')
             self.empty_since = None

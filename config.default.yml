@@ -1,8 +1,13 @@
 # Server Runtime Configuration
 server:
   runtime: bds # bds: plain Bedrock Dedicated Server. endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone)
+  # Pins. null follows the latest release through Geode's update flow (backup, install, start, roll back if the
+  # server does not start). A version holds it there. A pin older than what is installed is refused: restore a
+  # backup from before the update instead (a world opened by a newer BDS may not load on an older one).
+  bds:
+    version: null # Used with runtime: bds. e.g. "1.26.70.3"
   endstone:
-    version: "0.11.17" # Pinned Endstone release. Endstone installs the BDS version it supports. null installs the latest
+    version: null # e.g. "0.11.17". Endstone installs the BDS version it supports
     path: /endstone # Endstone's virtual environment. Mount a volume here so it survives image rebuilds
 
 # Backup Configuration
@@ -65,7 +70,7 @@ restarts:
 
 # Update Configuration
 updates:
-  auto_update_on_start: true
+  auto_update_on_start: true # When Geode starts, apply a pending update through the update flow (backup, roll back on failure)
   auto_update_if_empty: true # If server is empty for 20 minutes and updates are available, apply them
 
 # Maintenance Mode Configuration

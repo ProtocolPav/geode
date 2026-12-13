@@ -7,20 +7,25 @@ SERVER_DIR = Path('../server/')
 class ServerRuntime(ABC):
     """
     Everything that differs between running plain BDS and running it through another launcher.
-    BedrockServer only talks to the server through this interface; if a runtime difference shows up
-    outside src/runtimes/, this class is missing a method.
+    BedrockServer and UpdateManager only talk to the server through this interface; if a runtime difference
+    shows up outside src/runtimes/, this class is missing a method.
+
+    Versions are dicts of component -> version, e.g. {'minecraft': '1.26.70.3'} or {'endstone': '0.11.17'}.
     """
     name: str
+
+    # Files in server_dir that an install overwrites and that rollback must put back from a snapshot. Empty when
+    # install_versions() can reinstall an earlier version by itself.
+    rollback_files: tuple[str, ...] = ()
 
     def __init__(self, server_dir: Path = SERVER_DIR):
         self.server_dir = server_dir
 
     @abstractmethod
-    async def prepare(self, update: bool) -> None:
+    async def prepare(self) -> None:
         """
-        Make sure the server is installed before a start.
-
-        :param update: Whether to update an existing install. A missing server is always installed.
+        Before a start: install the server if it is missing and apply the pins. Never upgrades an unpinned
+        install; upgrades go through UpdateManager, which backs up first and can roll back.
         """
 
     @abstractmethod
@@ -39,6 +44,18 @@ class ServerRuntime(ABC):
     def message(self, raw: str) -> str:
         """Strip the runtime's log prefix (timestamp, level) from a console line."""
 
-    async def available_update(self) -> str | None:
-        """The version an update would install, or None if there is nothing to update."""
-        return None
+    @abstractmethod
+    async def installed_versions(self) -> dict[str, str | None]:
+        """Installed version of each component."""
+
+    @abstractmethod
+    def pinned_versions(self) -> dict[str, str]:
+        """Components held at a version on purpose."""
+
+    @abstractmethod
+    async def available_update(self) -> dict[str, str] | None:
+        """Newer versions of the unpinned components, or None if there is nothing to update."""
+
+    @abstractmethod
+    async def install_versions(self, versions: dict[str, str]) -> None:
+        """Install exactly these versions, newer or older."""

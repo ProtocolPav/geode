@@ -18,6 +18,7 @@ controls_blueprint = Blueprint('controls', '/controls')
     Response(status=500, description="Unable to stop")
 ])
 async def stop(request, geode: Geode):
+    geode.ensure_not_updating()
     await geode.server.stop()
 
     return sanic.empty(status=201)
@@ -28,6 +29,7 @@ async def stop(request, geode: Geode):
     Response(status=500, description="Unable to start")
 ])
 async def start(request, geode: Geode):
+    geode.ensure_not_updating()
     await geode.server.start()
 
     return sanic.empty(status=201)
@@ -48,6 +50,7 @@ async def kill(request, geode: Geode):
     Response(status=500, description="Unable to restart server")
 ])
 async def restart(request, geode: Geode):
+    geode.ensure_not_updating()
     await geode.restart_server()
 
     return sanic.empty(status=201)

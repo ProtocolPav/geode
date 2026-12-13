@@ -30,6 +30,7 @@ from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
     _stopping: bool = False
+    last_backup: str | None = None  # Path of the last successful backup, as RestorationHandler takes it
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()
@@ -95,17 +96,13 @@ class BedrockServer:
             logger.info(f'Server process exited with code {exit_code}')
             self.emit('server.stop', exit_code)
 
-    async def start(self, update: bool | None = None):
+    async def start(self):
         """
-        Start the server.
-
-        :param update: Whether to update the server before starting. Defaults to updates.auto_update_on_start.
+        Start the server. The runtime installs it if missing and applies the pins first; it never upgrades
+        on its own (see UpdateManager).
         """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
-            if update is None:
-                update = self.config.get('updates', {}).get('auto_update_on_start', True)
-
-            await self.runtime.prepare(update=update)
+            await self.runtime.prepare()
             await installation.ensure_unmined()
 
             prop_file = Properties()
@@ -248,7 +245,7 @@ class BedrockServer:
                 await backup_handler.map_update()
                 self.emit('broadcast.message', f'Map Update complete!')
             elif self.status == 'backup':
-                await backup_handler.backup()
+                self.last_backup = await backup_handler.backup()
         finally:
             await self.send_command('save resume')
 

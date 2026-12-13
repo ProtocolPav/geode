@@ -37,7 +37,7 @@ class RestorationHandler:
             if server_path_file.exists() and file.is_dir():
                 shutil.rmtree(server_path_file, ignore_errors=True)
             elif not file.is_dir():
-                server_path_file.unlink()
+                server_path_file.unlink(missing_ok=True)
 
             logger.debug(f'Copying {file} to {server_path_file}')
             if file.is_dir():

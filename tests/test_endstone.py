@@ -74,54 +74,91 @@ def test_minecraft_key(a, b, cmp):
 def test_refuses_to_downgrade_a_bds_world(tmp_path):
     r = runtime(tmp_path)
     (tmp_path / 'server' / 'version.geode').write_text('1.26.80.1')
-    with pytest.raises(RuntimeError, match='downgrade'):
-        r._guard_downgrade('26.70')
+    with pytest.raises(RuntimeError, match='newer than the 26.70'):
+        r._check_bds('26.70')
     assert r.version() is None
 
 
 def test_same_version_skips_redownload(tmp_path):
     r = runtime(tmp_path)
     (tmp_path / 'server' / 'version.geode').write_text('1.26.70.3')
-    r._guard_downgrade('26.70')
+    r._check_bds('26.70')
     assert r.version() == '26.70'
 
 
 def test_older_bds_is_left_to_the_launcher(tmp_path):
     r = runtime(tmp_path)
     (tmp_path / 'server' / 'version.geode').write_text('1.26.60.2')
-    r._guard_downgrade('26.70')
+    r._check_bds('26.70')
     assert r.version() is None
 
 
-def test_existing_version_txt_is_left_alone(tmp_path):
+def test_refuses_an_endstone_older_than_the_installed_bds(tmp_path):
     r = runtime(tmp_path)
-    (tmp_path / 'server' / 'version.geode').write_text('1.26.80.1')
-    (tmp_path / 'server' / 'version.txt').write_text('26.70')
-    r._guard_downgrade('26.70')
+    (tmp_path / 'server' / 'version.txt').write_text('26.80')
+    with pytest.raises(RuntimeError, match='BDS 26.80, newer than the 26.70'):
+        r._check_bds('26.70')
+    r._check_bds('26.80')
+    r._check_bds('26.90')  # the launcher upgrades
 
 
-@pytest.mark.parametrize('pinned, installed, update, expect_install', [
-    ('0.11.17', None, False, True),       # fresh
-    ('0.11.17', '0.11.17', True, False),  # pinned and installed
-    ('0.11.17', '0.11.16', False, True),  # pin changed: applied even without auto update
-    (None, '0.11.16', False, False),      # latest, but updates off
-    (None, '0.11.16', True, True),        # latest, updates on
+@pytest.mark.parametrize('pin, installed, expected', [
+    (None, None, '0.11.17'),        # fresh: latest
+    (None, '0.11.16', None),        # installed and unpinned: start never upgrades
+    ('0.11.17', '0.11.16', '0.11.17'),  # a changed pin is applied on start
+    ('0.11.17', '0.11.17', None),
+    ('0.11.16', None, '0.11.16'),
 ])
-def test_prepare_install_decision(tmp_path, pinned, installed, update, expect_install):
-    r = runtime(tmp_path, pinned)
+def test_prepare_installs_only_missing_and_pinned(tmp_path, pin, installed, expected):
+    r = runtime(tmp_path, pin)
+    with mock.patch.object(EndstoneRuntime, 'installed_endstone', mock.AsyncMock(return_value=installed)), \
+         mock.patch.object(EndstoneRuntime, 'latest_release', mock.AsyncMock(return_value='0.11.17')), \
+         mock.patch.object(EndstoneRuntime, 'supported_minecraft', mock.AsyncMock(return_value='26.70')), \
+         mock.patch.object(EndstoneRuntime, 'install_versions', mock.AsyncMock()) as install:
+        asyncio.run(r.prepare())
+
+    if expected is None:
+        install.assert_not_called()
+    else:
+        install.assert_awaited_once_with({'endstone': expected})
+
+
+def test_prepare_puts_back_endstone_when_the_pin_is_too_old(tmp_path):
+    r = runtime(tmp_path, '0.11.10')
+    (tmp_path / 'server' / 'version.txt').write_text('26.70')
+    with mock.patch.object(EndstoneRuntime, 'installed_endstone', mock.AsyncMock(return_value='0.11.17')), \
+         mock.patch.object(EndstoneRuntime, 'supported_minecraft', mock.AsyncMock(return_value='26.60')), \
+         mock.patch.object(EndstoneRuntime, 'install_versions', mock.AsyncMock()) as install:
+        with pytest.raises(RuntimeError, match='newer than the 26.60'):
+            asyncio.run(r.prepare())
+    assert [c.args[0] for c in install.await_args_list] == [{'endstone': '0.11.10'}, {'endstone': '0.11.17'}]
+
+
+@pytest.mark.parametrize('pin, installed, latest, expected', [
+    (None, '0.11.16', '0.11.17', {'endstone': '0.11.17'}),
+    (None, '0.11.17', '0.11.17', None),
+    ('0.11.16', '0.11.16', '0.11.17', None),  # pinned: never offered
+    (None, '0.11.17', '0.11.16', None),       # an older release on PyPI (yanked latest) is not an update
+    (None, None, '0.11.17', None),            # not installed: prepare() installs it
+])
+def test_available_update(tmp_path, pin, installed, latest, expected):
+    r = runtime(tmp_path, pin)
+    with mock.patch.object(EndstoneRuntime, 'installed_endstone', mock.AsyncMock(return_value=installed)), \
+         mock.patch.object(EndstoneRuntime, 'latest_release', mock.AsyncMock(return_value=latest)):
+        assert asyncio.run(r.available_update()) == expected
+
+
+def test_install_versions(tmp_path):
+    r = runtime(tmp_path)
     r.venv.joinpath('bin').mkdir(parents=True)
     r.python.touch()
-    check = mock.AsyncMock(return_value='26.70')
-
+    check = mock.AsyncMock(return_value='')
     with mock.patch('src.runtimes.endstone.shutil.which', return_value='/usr/bin/uv'), \
-         mock.patch.object(EndstoneRuntime, 'installed_endstone', mock.AsyncMock(return_value=installed)), \
          mock.patch.object(EndstoneRuntime, '_check', check):
-        asyncio.run(r.prepare(update=update))
-
-    installs = [c for c in check.await_args_list if 'install' in c.args]
-    assert bool(installs) == expect_install
-    if installs:
-        assert installs[0].args[-1] == (f'endstone=={pinned}' if pinned else 'endstone')
+        asyncio.run(r.install_versions({'endstone': '0.11.17'}))
+    assert check.await_args.args[-1] == 'endstone==0.11.17'
+    assert r.pinned_versions() == {'endstone': '0.11.17'}
+    assert runtime(tmp_path, None).pinned_versions() == {}
 
 
 def test_real_launcher_lines(tmp_path):

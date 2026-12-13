@@ -12,7 +12,7 @@ def get_runtime(config) -> ServerRuntime:
 
     match settings.runtime:
         case 'bds':
-            return BdsRuntime()
+            return BdsRuntime(settings.bds)
         case 'endstone':
             return EndstoneRuntime(settings.endstone)
         case _:

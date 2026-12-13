@@ -96,6 +96,25 @@ docker run -d \
 
 Edit `config.yml` to configure backups, restarts, Discord relay, and other settings. See `config.default.yml` for all available options.
 
+### Server Runtime (BDS or Endstone)
+
+Geode runs plain Bedrock Dedicated Server by default. It can instead run BDS through [Endstone](https://github.com/EndstoneMC/endstone), which keeps vanilla gameplay and adds verified, pinnable server installs:
+
+```yaml
+server:
+  runtime: endstone   # or: bds (default)
+  endstone:
+    version: "0.11.17" # pinned Endstone release; it installs the BDS version it supports
+```
+
+Endstone lives in its own virtual environment at `/endstone`. Mount a volume there so it survives image rebuilds:
+
+```bash
+-v geode-endstone:/endstone
+```
+
+With Endstone, the BDS version follows the pinned Endstone release, so a new Mojang release is only installed once Endstone supports it. Geode refuses to start Endstone on a world that a newer BDS has already opened, since that would downgrade it. Endstone sends Sentry crash reports and bStats usage statistics by default.
+
 ### Custom Map Rendering
 
 Geode uses [Unmined](https://unmined.net/) for world map rendering. Customize via Docker volumes:
@@ -114,6 +133,7 @@ Standard Bedrock server files are located in `/server`:
 - `server.properties` - Server configuration
 - `allowlist.json` - Whitelisted players
 - `permissions.json` - Operator permissions
+- `endstone.toml`, `plugins/` - Endstone configuration and plugins (runtime `endstone` only)
 
 ---
 
@@ -158,5 +178,6 @@ These are *some* future roadmap items, in no particular order:
 ## Acknowledgments
 
 - [Bedrock Dedicated Server](https://www.minecraft.net/en-us/download/server/bedrock) by Mojang
+- [Endstone](https://github.com/EndstoneMC/endstone) as an optional server runtime
 - [Unmined](https://unmined.net/) for map rendering
 - [Sanic](https://sanic.readthedocs.io/) async web framework

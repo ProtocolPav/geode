@@ -29,6 +29,9 @@ EXPOSE 19133/tcp
 EXPOSE 19133/udp
 EXPOSE 8000
 
+# Endstone's virtual environment (server.runtime: endstone), kept apart from Geode's and from /server
+VOLUME /endstone
+
 # Set environment + workdir
 ENV PYTHONPATH="${PYTHONPATH}:/geode/"
 ENV CLOUD_SERVICE=${CLOUD_SERVICE}

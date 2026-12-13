@@ -21,7 +21,8 @@ def default_parsers() -> list[EventParser]:
     """
     return [
         # Server Events
-        EventParser('server.start', re.compile(r'^Server started', re.IGNORECASE)),
+        # Endstone may print a logger name first, e.g. "[Server] Server started."
+        EventParser('server.start', re.compile(r'^(?:\[[^\]]+\] )?Server started', re.IGNORECASE)),
 
         # Backup Events, only while a backup or map render holds saves. Outside one, a line such as a
         # timestamp ("12:00") would otherwise look like the save query file list.

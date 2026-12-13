@@ -6,22 +6,23 @@ from src.runtimes.bds import BdsRuntime
 FIXTURES = Path(__file__).parent / 'fixtures'
 
 
-def events(log: str) -> list[tuple[str, tuple]]:
+def events(log: str, runtime=None) -> list[tuple[str, tuple]]:
     """
     Replays a log, following the status like BedrockServer does: a backup starts just before the
     'Saving...' line (Geode sends save hold) and ends when the world resumes.
     """
+    runtime = runtime or BdsRuntime()
     parsers = default_parsers()
-    status = 'started'
+    status = 'stopped'
     found = []
     for raw in (FIXTURES / log).read_text().splitlines():
-        line = BdsRuntime().message(raw)
+        line = runtime.message(raw)
         if line.startswith('Saving'):
             status = 'backup'
         parsed = parse_line(parsers, line, status)
         if parsed:
             found.append((parsed.name, parsed.args))
-            if parsed.name == 'backup.resume':
+            if parsed.name in ('server.start', 'backup.resume'):
                 status = 'started'
     return found
 
@@ -60,3 +61,17 @@ def test_name_colon_number_is_not_a_file_list_outside_a_backup():
     parsers = default_parsers()
     assert parse_line(parsers, 'Players online:3', 'started') is None
     assert parse_line(parsers, 'Players online:3', 'backup').name == 'backup.query'
+
+
+def test_endstone_log_events_in_order():
+    # Raw lines from Endstone 0.11.17's logs/latest.log (BDS 1.26.70.3), including a backup
+    from src.models.settings import EndstoneSettings
+    from src.runtimes.endstone import EndstoneRuntime
+
+    found = events('endstone.log', EndstoneRuntime(EndstoneSettings()))
+    assert [name for name, _ in found] == ['server.start', 'backup.hold', 'backup.query', 'backup.resume']
+
+    files = dict(found)['backup.query']
+    assert ('test/db/025971.ldb', '2119924') in files
+    assert ('test/levelname.txt', '8') in files
+    assert len(files) == 8

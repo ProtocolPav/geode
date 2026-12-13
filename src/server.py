@@ -72,7 +72,7 @@ class BedrockServer:
 
             line = self.runtime.message(raw.decode(errors='replace').rstrip())
 
-            parsed = parse_line(self.parsers, line)
+            parsed = parse_line(self.parsers, line, self.status)
             if parsed:
                 self.emit(parsed.name, line, *parsed.args)
 

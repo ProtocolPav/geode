@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from src.handlers.backup import copy_world
+from src.handlers.backup import CopyStopped, copy_world
 from src.operations import world
 from src.operations.activity import ActivityTracker
 from src.operations.runner import OperationRunner
@@ -179,6 +180,41 @@ def test_server_exit_during_a_hold_fails_the_operation_instead_of_hanging(live):
         await server.kill()
 
     run(scenario())
+
+
+def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_path):
+    async def scenario():
+        runner, server = await live.make()
+        finished = []
+
+        def slow_copy(file_list, dst, server_path, stop):
+            while not stop.wait(0.01):  # a huge world on a slow disk
+                pass
+            finished.append(True)
+            raise CopyStopped('stopped')
+
+        runner.copy_live_world = partial(world.copy_live_world, copy_timeout=0.3)
+        try:
+            with mock.patch('src.operations.world.copy_world', slow_copy):
+                op = await runner.submit('backup', 'test').wait()
+            assert op.state == 'failed'
+            assert 'Copying the world took longer than' in op.error
+            assert finished == [True]  # the thread was stopped, not left running
+            assert commands(live.dir)[-1] == 'save resume'
+            assert not server.saving
+            assert list((tmp_path / 'snapshots').iterdir()) == []
+        finally:
+            await server.kill()
+
+    run(scenario())
+
+
+def test_copy_world_stops_when_asked(tmp_path):
+    server_dir = make_server_dir(tmp_path / 'server')
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(CopyStopped):
+        copy_world((('Test/level.dat', 4),), tmp_path / 'copy', server_dir, stop)
 
 
 # The runner with stand-in steps

@@ -60,6 +60,7 @@ class OperationRunner:
         self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = backup_steps.upload_snapshot
         self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = backup_steps.render_snapshot
         self.restore_files: Callable[[str], Awaitable[None]] = lambda path: RestorationHandler(path).restore_backup()
+        self.copy_timeout = world.COPY_TIMEOUT
         self.upload_timeout = UPLOAD_TIMEOUT
         self.render_timeout = RENDER_TIMEOUT
         self.stop_timeout = STOP_TIMEOUT
@@ -169,7 +170,7 @@ class OperationRunner:
             else:
                 op.step = 'copying the world from disk'
                 files = await asyncio.to_thread(backup_steps.world_files_on_disk, snapshot.level_name, self.server_path)
-                await asyncio.to_thread(backup_steps.copy_world, files, snapshot.path, self.server_path)
+                await world.copy_files(files, snapshot.path, self.server_path, self.copy_timeout)
             await asyncio.to_thread(backup_steps.copy_extras, snapshot.path, self.server_path)
         except BaseException:
             self.snapshots.discard(snapshot)

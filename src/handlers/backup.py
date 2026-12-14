@@ -8,6 +8,7 @@ The steps of a backup and a map render, each working on a snapshot (see src.oper
 import asyncio
 import shutil
 import tempfile
+import threading
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,11 @@ from src.operations.snapshots import Snapshot
 
 SERVER_PATH = Path('../server/')
 BACKUP_PATH = Path('../server/backups/')
+COPY_CHUNK = 1024 * 1024  # bytes copied between checks of the stop flag
+
+
+class CopyStopped(Exception):
+    """A world copy was stopped through its stop flag (time limit or cancellation)."""
 
 
 def level_name(server_path: Path = SERVER_PATH) -> str:
@@ -30,10 +36,11 @@ def level_name(server_path: Path = SERVER_PATH) -> str:
     return properties.properties['level-name']
 
 
-def copy_world(file_list: tuple, dst: Path, server_path: Path = SERVER_PATH):
+def copy_world(file_list: tuple, dst: Path, server_path: Path = SERVER_PATH, stop: threading.Event | None = None):
     """
-    Copy the world files `save query` listed into dst/worlds/, each truncated to the length BDS reported: past it,
-    a file may hold writes made after the save hold.
+    Copy the world files `save query` listed into dst/worlds/, each cut at the length BDS reported: past it, a file
+    may hold writes made after the save hold. Runs in a thread, which asyncio cannot interrupt, so it checks `stop`
+    every COPY_CHUNK bytes and raises CopyStopped once it is set.
 
     :param file_list: (path relative to worlds/, length) pairs, as BDS lists them
     """
@@ -43,10 +50,18 @@ def copy_world(file_list: tuple, dst: Path, server_path: Path = SERVER_PATH):
         target = dst / 'worlds' / file_name
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        if source.exists():
-            shutil.copyfile(source, target)
-            with open(target, 'a') as f:
-                f.truncate(int(file_length))
+        if not source.exists():
+            continue
+        remaining = int(file_length)
+        with open(source, 'rb') as src, open(target, 'wb') as out:
+            while remaining > 0:
+                if stop is not None and stop.is_set():
+                    raise CopyStopped(f'Stopped while copying {file_name}')
+                chunk = src.read(min(COPY_CHUNK, remaining))
+                if not chunk:
+                    break
+                out.write(chunk)
+                remaining -= len(chunk)
 
 
 def world_files_on_disk(level: str, server_path: Path = SERVER_PATH) -> tuple:

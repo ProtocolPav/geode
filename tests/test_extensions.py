@@ -87,7 +87,7 @@ def fake_sources(tmp_path):
         return Release(version=version, url=f'https://x/endstone_{name}-{version}-py3-none-any.whl',
                        filename=f'endstone_{name}-{version}-py3-none-any.whl')
 
-    async def latest(source):
+    async def latest(source, minecraft=None):
         return make(source, LATEST[name_of(source).replace('endstone-', '')])
 
     async def release(source, version):
@@ -237,3 +237,67 @@ def test_github_release_by_version_tries_v_prefix_then_bare():
         found = run(sources.release(GithubSource(github='o/amethyst', asset='amethyst-v*.zip'), '2.20.1'))
     assert found.url == 'u'
     assert [c.args[0].rsplit('/', 1)[1] for c in get.await_args_list] == ['v2.20.1', '2.20.1']
+
+
+def amethyst_release(tag, target=None):
+    assets = [{'name': f'amethyst-v{tag}.zip', 'browser_download_url': f'zip-{tag}'}]
+    if target:
+        assets.append({'name': 'target.json', 'browser_download_url': f'target-{tag}'})
+    return {'tag_name': f'v{tag}', 'draft': False, 'prerelease': False, 'assets': assets}
+
+
+@pytest.mark.parametrize('minecraft, expected', [
+    ('1.26.90.1', '2.22.0'),   # new enough for the newest
+    ('26.80', '2.21.0'),       # Endstone's naming; the newest needs 1.26.90
+    ('1.26.70.3', '2.20.0'),   # no target.json: assumed to run
+    (None, '2.22.0'),          # BDS not installed yet: no filtering
+])
+def test_github_latest_passes_over_releases_for_a_newer_bds(minecraft, expected):
+    from src.models.settings import GithubSource
+    responses = {
+        'releases': [amethyst_release('2.22.0', '1.26.90'), amethyst_release('2.21.0', '1.26.80'),
+                     amethyst_release('2.20.0')],
+        'target-2.22.0': {'minecraft': '1.26.90', 'amethyst': '2.22.0'},
+        'target-2.21.0': {'minecraft': '1.26.80', 'amethyst': '2.21.0'},
+    }
+    get = mock.AsyncMock(side_effect=lambda url: responses['releases' if 'releases?' in url else url])
+    with mock.patch.object(sources, '_get_json', get):
+        found = run(sources.latest(GithubSource(github='o/amethyst', asset='amethyst-v*.zip'), minecraft))
+    assert found.version == expected
+
+
+def test_github_latest_with_no_release_for_this_bds():
+    from src.models.settings import GithubSource
+    get = mock.AsyncMock(side_effect=lambda url: [amethyst_release('2.22.0', '1.26.90')] if 'releases?' in url
+                         else {'minecraft': '1.26.90'})
+    with mock.patch.object(sources, '_get_json', get):
+        with pytest.raises(sources.ReleaseNotFound, match='every release needs a newer BDS'):
+            run(sources.latest(GithubSource(github='o/amethyst', asset='amethyst-v*.zip'), '1.26.70.3'))
+
+
+def test_pinned_addon_for_a_newer_bds_is_not_downloaded(server, fake_sources):
+    m, runtime = manager(server, {**AMETHYST, 'version': '2.22.0'})
+    newer = Release(version='2.22.0', url='u', filename='amethyst-v2.22.0.zip', target='1.26.90')
+    with mock.patch.object(sources, 'release', mock.AsyncMock(return_value=newer)):
+        with pytest.raises(ExtensionError, match='needs BDS 1.26.90'):
+            run(m.install_versions({'amethyst': '2.22.0'}))
+    sources.download.assert_not_called()
+
+
+def test_load_check_patterns(server, fake_sources):
+    amethyst = {**AMETHYST, 'load_check': {'expect': r'\[Amethyst\] Loaded', 'errors': r'\[Amethyst\] Error loading'}}
+    m, runtime = manager(server, amethyst)
+    run(m.prepare())
+    stack = ['Pack Stack - [00] Amethyst BP (id: %s, version: 2.20.1)' % BP]
+
+    assert run(m.load_problems(stack + ['[Scripting] [Amethyst] Loaded Commands'])) == {}
+    assert run(m.load_problems(stack + ['[Scripting] [Amethyst] Loaded Commands',
+                                        '[Scripting] [Amethyst] Error loading Quests Feature: TypeError'])) == {
+        'amethyst': ['[Scripting] [Amethyst] Error loading Quests Feature: TypeError']}
+    assert run(m.load_problems(stack)) == {'amethyst': [r"no log line matched '\\[Amethyst\\] Loaded'"]}
+
+
+def test_load_check_patterns_must_be_valid():
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError, match='not a valid regular expression'):
+        server_settings({'server': {'extensions': [{**AMETHYST, 'load_check': {'errors': '[Amethyst'}}]}})

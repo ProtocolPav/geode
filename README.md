@@ -134,12 +134,17 @@ server:
       source: {github: ProtocolPav/amethyst, asset: "amethyst-v*.zip"}
       version: null             # null follows the latest release; "2.20.1" pins it
       strict: true              # roll an update back if it does not load afterwards
+      load_check:               # optional log patterns (regular expressions)
+        expect: '\[Amethyst\] Loaded'
+        errors: '\[Amethyst\] Error loading'
 ```
 
 - **Plugins** come from PyPI or a wheel in a GitHub release, and are installed into Endstone's environment together with Endstone, so an incompatible plugin fails the install before anything changes.
 - **Addons** come from a GitHub release (`.zip`, `.mcaddon` or `.mcpack`). They are installed into the world (`worlds/<level-name>/behavior_packs/` and `resource_packs/`), never at the server root, and enabled in the world's `world_behavior_packs.json` / `world_resource_packs.json`.
 - Each start installs what is missing or pinned and removes extensions with `enabled: false`. Updates go through the update flow with the server (`GET /updates`, `POST /updates/apply`).
 - After an update Geode checks each extension loaded: Endstone logs `Enabling <plugin>`, and BDS lists each behaviour pack in its pack stack. A `strict` extension that did not load rolls the update back; the others are reported in the update result.
+- A GitHub release may carry a `target.json` asset naming the oldest BDS it runs on (`{"minecraft": "1.26.34"}`), as Amethyst's releases do. Geode passes over releases for a newer BDS than the server runs, and refuses to install a pinned one. The same file at the root of the release zip is checked on install.
+- `load_check` adds the extension's own log lines to the check: a line that must appear (`expect`) and lines that mean it failed (`errors`).
 - `GET /extensions` lists the managed extensions with their state and load problems, and the plugins and packs installed by hand, which Geode never changes. Removing an entry from the list leaves what it installed in place.
 - Set `GITHUB_TOKEN` for a higher GitHub API rate limit if you use many GitHub sources.
 

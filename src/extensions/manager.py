@@ -116,7 +116,7 @@ class ExtensionManager:
             if extension.version or current is None:
                 continue  # pinned, or not installed yet (prepare() installs it)
             try:
-                latest = await sources.latest(extension.source)
+                latest = await sources.latest(extension.source, self.runtime.version())
             except Exception as e:
                 logger.warning(f'Could not check {extension.name} for updates: {e}')
                 continue
@@ -189,6 +189,9 @@ class ExtensionManager:
             return
 
         release = await sources.release(extension.source, version)
+        if not sources.runs_on(release, self.runtime.version()):
+            raise AddonError(f'{extension.name} {version} needs BDS {release.target} or newer, and the server runs '
+                             f'{self.runtime.version()}')
         with tempfile.TemporaryDirectory() as temp:
             archive = Path(temp) / release.filename
             logger.info(f'{Colors.BOLD}{Colors.BLUE}Downloading addon {extension.name} {version}...{Colors.END}')
@@ -219,7 +222,7 @@ class ExtensionManager:
                 elif extension.version and installed != extension.version:
                     changes[extension.name] = extension.version
                 elif installed is None:
-                    changes[extension.name] = (await sources.latest(extension.source)).version
+                    changes[extension.name] = (await sources.latest(extension.source, self.runtime.version())).version
             except Exception as e:
                 logger.error(f'Extension {extension.name}: {e}')
 
@@ -262,9 +265,23 @@ class ExtensionManager:
                     elif pack.type == 'behavior' and has_pack_stack and not any(
                             'Pack Stack' in l and pack.uuid in l for l in lines):
                         found.append(f'{pack.name} ({pack.uuid}) is not in the pack stack')
+            found += self._log_check(extension, lines)
             if found:
                 problems[extension.name] = found
         return problems
+
+    @staticmethod
+    def _log_check(extension: ExtensionSettings, lines: list[str]) -> list[str]:
+        """The extension's own load_check patterns, e.g. Amethyst's "[Amethyst] Loaded" / "Error loading" lines."""
+        check = extension.load_check
+        if check is None:
+            return []
+        found = []
+        if check.errors:
+            found += [line for line in lines if re.search(check.errors, line)][:10]
+        if check.expect and not any(re.search(check.expect, line) for line in lines):
+            found.append(f'no log line matched {check.expect!r}')
+        return found
 
     # --- listing ---
 

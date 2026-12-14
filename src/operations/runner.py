@@ -84,6 +84,7 @@ class OperationRunner:
         op = Operation(kind, params=params, triggers=[trigger])
         self.active.append(op)
         op.task = asyncio.create_task(self._run(op), name=f'Operation {kind} {op.id}')
+        op.task.add_done_callback(lambda _: self._never_ran(op))
         logger.info(f'Queued {kind} {op.id} ({trigger})')
 
         if op.priority < 0 and holder and holder.task and not holder.task.done():
@@ -132,6 +133,25 @@ class OperationRunner:
                 self.active.remove(op)
             self.history.append(op)
             op.done.set()
+
+    def _never_ran(self, op: Operation):
+        """
+        A task cancelled before its first step (preemption right after a submit) never runs _run, so nothing would
+        close the operation or release the snapshot it was given: do both here.
+        """
+        if op.done.is_set():
+            return
+        op.state = 'cancelled'
+        op.finished_at = datetime.now()
+        if op in self.active:
+            self.active.remove(op)
+        self.history.append(op)
+        snapshot = op.params.get('snapshot')
+        if snapshot is not None:
+            snapshot.uploading = False
+            self.snapshots.release(snapshot)  # Keeps its pending-upload marker: uploaded after the next start
+        op.done.set()
+        logger.warning(f'{op.kind} {op.id} was cancelled before it started')
 
     async def _alert(self, op: Operation):
         try:

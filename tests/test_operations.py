@@ -641,3 +641,26 @@ def test_a_kept_backup_that_fails_again_is_dropped(stub, alerts):
         assert kept.path.exists()  # deleted once it is not the latest
 
     run(scenario())
+
+
+def test_an_operation_cancelled_before_it_starts_is_closed_and_releases_its_snapshot(stub):
+    async def scenario():
+        runner, server = stub()
+        runner.steps.upload.release.clear()
+        first = runner.submit('backup', 'schedule')
+        await runner.steps.upload.started.wait()
+        await runner.cancel_all()
+        snapshot = runner.snapshots.pending_uploads()[0]
+        assert snapshot.refs == 0 and not snapshot.uploading
+
+        runner.retry_pending_uploads()
+        retry = runner.find('backup')
+        assert snapshot.refs == 1 and snapshot.uploading
+        retry.task.cancel()  # before its task ever ran
+        await asyncio.sleep(0)
+        assert (await asyncio.wait_for(retry.wait(), 1)).state == 'cancelled'
+        assert runner.active == [] and runner.history[-1] is retry
+        assert snapshot.refs == 0 and not snapshot.uploading and snapshot.pending_upload
+        assert first.state == 'cancelled'
+
+    run(scenario())

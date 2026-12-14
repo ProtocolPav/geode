@@ -114,18 +114,30 @@ def setup(tmp_path, relay):
         runtime = cls(server_dir, update)
         server = BedrockServer(runtime, extensions or Extensions())
         server.status = 'stopped'
-        geode = SimpleNamespace(server=server, initiate_save=mock.AsyncMock())
+        operations = SimpleNamespace(backup_now=mock.AsyncMock(side_effect=backup_now))
+        geode = SimpleNamespace(server=server, operations=operations)
         manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', start_timeout=5, load_check_delay=0)
         return manager, runtime, server
 
-    backup = mock.MagicMock()
-    backup.backup = mock.AsyncMock(return_value='../server/backups/hourly/Test_before_update.zip')
+    backup = SimpleNamespace(error=None, server_running=None)
+
+    async def backup_now():
+        # The runner backs up through save hold or from disk; here only the order matters
+        backup.server_running = backup.server.running
+        if backup.error:
+            raise backup.error
+        return '../server/backups/hourly/Test_before_update.zip'
+
+    def make_and_track(*args, **kwargs):
+        manager, runtime, server = make(*args, **kwargs)
+        backup.server = server
+        return manager, runtime, server
+
     restoration = mock.MagicMock()
     restoration.return_value.restore_backup = mock.AsyncMock()
 
-    with mock.patch('src.updates.BackupHandler.from_disk', return_value=backup) as from_disk, \
-         mock.patch('src.updates.RestorationHandler', restoration):
-        yield SimpleNamespace(make=make, from_disk=from_disk, backup=backup, restoration=restoration, dir=server_dir)
+    with mock.patch('src.updates.RestorationHandler', restoration):
+        yield SimpleNamespace(make=make_and_track, backup=backup, restoration=restoration, dir=server_dir)
 
 
 async def finish(server):
@@ -150,7 +162,7 @@ def test_update_from_stopped(setup):
             assert runtime.installed['endstone'] == '2.0'
             assert result.previous['endstone'] == '1.0'
             assert result.backup == '../server/backups/hourly/Test_before_update.zip'
-            setup.from_disk.assert_called_once_with('Test')
+            manager.geode.operations.backup_now.assert_awaited_once()
         finally:
             await finish(server)
 
@@ -196,7 +208,7 @@ def test_runtime_without_snapshot_rolls_back_by_reinstalling(setup, tmp_path):
 def test_failed_backup_changes_nothing(setup):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': '2.0'})
-        setup.backup.backup.side_effect = OSError('disk full')
+        setup.backup.error = OSError('disk full')
         result = await manager.apply()
         assert result.outcome == 'failed'
         assert 'disk full' in result.error
@@ -215,15 +227,11 @@ def test_running_server_is_backed_up_live_then_stopped(setup):
                 break
             await asyncio.sleep(0.1)
 
-        async def save(kind):
-            server.last_backup = '../server/backups/hourly/live.zip'
-        manager.geode.initiate_save.side_effect = save
-
         result = await manager.apply()
         try:
             assert result.outcome == 'updated', result.error
-            assert result.backup == '../server/backups/hourly/live.zip'
-            setup.from_disk.assert_not_called()
+            assert setup.backup.server_running, 'backed up before the server was stopped'
+            manager.geode.operations.backup_now.assert_awaited_once()
             assert runtime.installed['endstone'] == '2.0'
             assert server.status == 'started'
         finally:

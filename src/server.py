@@ -33,7 +33,6 @@ from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
     _stopping: bool = False
-    last_backup: str | None = None  # Path of the last successful backup, as RestorationHandler takes it
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()

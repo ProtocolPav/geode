@@ -68,3 +68,11 @@ class RelayHandler:
                          RelayModelType.OTHER,
                         "Server Announcement",
                         content)
+
+    @classmethod
+    async def relay_operation_failed(cls, client: AuthenticatedClient, kind: str, error: str | None):
+        await cls._relay(client,
+                         RelayModelType.OTHER,
+                         f"Geode: {kind.replace('_', ' ')} failed",
+                         f"{error or 'Unknown error'}\n"
+                         "-# *Powered by **Geode***")

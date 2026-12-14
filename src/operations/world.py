@@ -21,6 +21,7 @@ RESUME_TIMEOUT = 120  # seconds from save hold until save resume must be confirm
 COPY_TIMEOUT = 120  # seconds the world copy may take; the hold lasts at least this long
 QUERY_RETRY = 1  # seconds between save queries while BDS reports "A previous save has not been completed"
 RESUME_MIN_WAIT = 10  # seconds each save resume gets to be confirmed, even past the deadline
+CANCELLED_RESUME_WAIT = 2  # seconds a cancelled operation waits for save resume to be confirmed, sending it once
 
 
 async def copy_live_world(server: 'BedrockServer', dst, hold_timeout: float = HOLD_TIMEOUT,
@@ -79,7 +80,16 @@ async def _query(server: 'BedrockServer', timeout: float) -> tuple:
 
 
 async def _resume(server: 'BedrockServer', deadline: float):
-    """Send save resume and wait for it to be confirmed; send it once more if it is not."""
+    """
+    Send save resume and wait for it to be confirmed; send it once more if it is not. When the operation is being
+    cancelled (an urgent stop, preemption), send it once and wait briefly: what comes next stops the server, which
+    ends any hold, and must not wait minutes for it.
+    """
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        await _resume_once(server, CANCELLED_RESUME_WAIT)
+        return
+
     for attempt in range(2):
         if not server.running:
             return  # No process, no hold
@@ -94,6 +104,17 @@ async def _resume(server: 'BedrockServer', deadline: float):
             logger.error(f'Could not send save resume: {e}')
             return
     raise OperationFailed('save resume was not confirmed: the world may still be held')
+
+
+async def _resume_once(server: 'BedrockServer', wait: float):
+    if not server.running:
+        return
+    resumed = server.expect('backup.resume')
+    try:
+        await server.send_command('save resume')
+        await _wait(resumed, wait, 'save resume was not confirmed')
+    except (OperationFailed, OSError, RuntimeError) as e:
+        logger.warning(f'{e} (operation cancelled)')
 
 
 async def _wait(future: asyncio.Future, timeout: float, message: str):

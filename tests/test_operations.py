@@ -209,6 +209,27 @@ def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_p
     run(scenario())
 
 
+def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
+    async def scenario():
+        runner, server = await live.make()
+        (live.dir / 'no-hold').touch()
+        (live.dir / 'no-resume').touch()
+        try:
+            op = runner.submit('backup', 'test')
+            await wait_for(lambda: 'save hold' in commands(live.dir))
+            started = asyncio.get_running_loop().time()
+            op.task.cancel()
+            await op.wait()
+            assert op.state == 'cancelled'
+            assert asyncio.get_running_loop().time() - started < world.CANCELLED_RESUME_WAIT + 1
+            assert commands(live.dir) == ['save hold', 'save resume']
+            assert not server.saving
+            assert runner.world.holder is None
+        finally:
+            await server.kill()
+
+    run(scenario())
+
 def test_copy_world_stops_when_asked(tmp_path):
     server_dir = make_server_dir(tmp_path / 'server')
     stop = threading.Event()

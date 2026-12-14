@@ -656,7 +656,11 @@ def test_a_kept_backup_that_fails_again_is_dropped(stub, alerts):
         retry = runner.find('backup')
         assert (await retry.wait()).state == 'failed' and 'dropped' in retry.error
         assert runner.snapshots.pending_uploads() == []
-        assert kept.path.exists()  # deleted once it is not the latest
+        assert kept.path.exists()  # still the latest snapshot
+
+        runner.steps.upload = Uploads()
+        assert (await runner.submit('backup', 'schedule').wait()).state == 'succeeded'
+        assert not kept.path.exists()  # deleted once a newer snapshot exists
 
     run(scenario())
 

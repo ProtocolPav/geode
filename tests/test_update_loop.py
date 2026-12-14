@@ -13,7 +13,6 @@ class Operations:
     """Stand-in for OperationRunner: records what is submitted."""
 
     def __init__(self):
-        self.activity = SimpleNamespace(start=lambda: None, empty_since=None)
         self.limits = Limits()
         self.submitted = []
         self.retried = False
@@ -33,7 +32,8 @@ class Operations:
 def geode():
     async def make():
         server = SimpleNamespace(status='started', running=True, emit=mock.Mock())
-        return Geode(server=server, operations=Operations())
+        activity = SimpleNamespace(start=lambda: None, empty_since=None)
+        return Geode(server=server, operations=Operations(), activity=activity)
 
     g = asyncio.run(make())
     g.updates.available_update = mock.AsyncMock(return_value={'minecraft': '1.26.80.1'})
@@ -45,32 +45,32 @@ def run(coro):
 
 
 def test_not_empty_does_not_update(geode):
-    geode.operations.activity.empty_since = None
+    geode.activity.empty_since = None
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == []
 
 
 def test_waits_twenty_minutes(geode):
-    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=5)
+    geode.activity.empty_since = datetime.now() - timedelta(minutes=5)
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == []
 
 
 def test_updates_after_twenty_empty_minutes(geode):
-    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.activity.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == ['update']
 
 
 def test_no_update_available(geode):
-    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.activity.empty_since = datetime.now() - timedelta(minutes=21)
     geode.updates.available_update.return_value = None
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == []
 
 
 def test_not_while_an_update_is_queued(geode):
-    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.activity.empty_since = datetime.now() - timedelta(minutes=21)
     geode.operations.find = lambda kind: object() if kind == 'update' else None
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == []
@@ -78,7 +78,7 @@ def test_not_while_an_update_is_queued(geode):
 
 def test_only_while_started(geode):
     geode.server.status = 'stopping'
-    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.activity.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
     assert geode.operations.submitted == []
 

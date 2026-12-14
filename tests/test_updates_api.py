@@ -48,8 +48,8 @@ def test_apply_queues_an_update_and_a_second_request_joins_it(tmp_path):
         from src.operations.snapshots import SnapshotStore
 
         geode = make_geode()
-        geode.operations = OperationRunner(geode.server, geode.updates, SnapshotStore(tmp_path),
-                                           activity=SimpleNamespace(describe=lambda: {}))
+        geode.operations = OperationRunner(geode.server, geode.updates, SimpleNamespace(describe=lambda: {}),
+                                           SnapshotStore(tmp_path))
         started = asyncio.Event()
         release = asyncio.Event()
 

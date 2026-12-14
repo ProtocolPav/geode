@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 
 from src.handlers.loop import LoopHandler
 from src.models.messages import DiscordMessage, Message
+from src.operations.activity import ActivityTracker
 from src.operations.runner import OperationRunner
 from src.operations.steps import server_life
 from src.server import BedrockServer
@@ -20,7 +21,8 @@ class Geode:
     looper: LoopHandler = LoopHandler()
     server: BedrockServer
 
-    def __init__(self, server: BedrockServer | None = None, operations: OperationRunner | None = None):
+    def __init__(self, server: BedrockServer | None = None, operations: OperationRunner | None = None,
+                 activity: ActivityTracker | None = None):
         self.version = 'v1.0'
         self.start_time = datetime.now()
 
@@ -29,8 +31,9 @@ class Geode:
         logger.info(f'Running Geode {Colors.PURPLE}{self.version}{Colors.END}')
         self.server = server or BedrockServer()
         self.updates = UpdateManager(self)
-        self.operations = operations or OperationRunner(self.server, self.updates)
-        self.operations.activity.start()
+        self.activity = activity or ActivityTracker(self.server)  # Who is online, from Nexuscore
+        self.activity.start()
+        self.operations = operations or OperationRunner(self.server, self.updates, activity=self.activity)
 
         if self.config.get('updates', {}).get('auto_update_if_empty', False):
             self.looper.add_loop(Geode.update_if_empty_loop, 'Update If Empty Loop', EMPTY_CHECK_INTERVAL, 120)
@@ -81,7 +84,7 @@ class Geode:
         """
         Applies an available update once nobody has been online for EMPTY_UPDATE_AFTER, as the activity tracker sees.
         """
-        empty_since = self.operations.activity.empty_since
+        empty_since = self.activity.empty_since
         if self.server.status != 'started' or empty_since is None:
             return
         if datetime.now() - empty_since < EMPTY_UPDATE_AFTER or self.operations.find('update'):

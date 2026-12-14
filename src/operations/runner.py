@@ -38,12 +38,12 @@ class OperationRunner:
     operation of the same kind instead of adding another; backups are never dropped.
     """
 
-    def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', snapshots: SnapshotStore | None = None,
-                 activity: ActivityTracker | None = None, limits: Limits = Limits(), steps: Steps | None = None):
+    def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', activity: ActivityTracker,
+                 snapshots: SnapshotStore | None = None, limits: Limits = Limits(), steps: Steps | None = None):
         self.server = server
         self.updates = updates
         self.snapshots = snapshots or SnapshotStore()
-        self.activity = activity or ActivityTracker(server)
+        self.activity = activity  # Owned by Geode; map renders and GET /operations read it
         self.lanes = Lanes()
         self.active: list[Operation] = []
         self.history: deque[Operation] = deque(maxlen=HISTORY)

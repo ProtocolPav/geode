@@ -1,8 +1,10 @@
 import json
 import shutil
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Iterator
 
 from sanic.log import logger
 
@@ -67,6 +69,32 @@ class SnapshotStore:
                 logger.info(f'Removing incomplete snapshot {folder}')
                 shutil.rmtree(folder, ignore_errors=True)
         self.snapshots.sort(key=lambda s: s.created_at)
+
+    @contextmanager
+    def new(self, level_name: str, pending_upload: bool = False) -> Iterator[Snapshot]:
+        """
+        A new snapshot to fill inside the block. When the block ends normally the snapshot is complete, and the
+        caller holds one reference to it (release it with using()); when it raises, the folder is deleted.
+
+        The pending-upload marker is written before the snapshot is marked complete, so a crash can never leave a
+        complete backup that nothing remembers to upload.
+        """
+        snapshot = self.create(level_name)
+        try:
+            yield snapshot
+            snapshot.mark_pending_upload(pending_upload)
+            self.complete(snapshot)
+        except BaseException:
+            self.discard(snapshot)
+            raise
+
+    @contextmanager
+    def using(self, snapshot: Snapshot) -> Iterator[Snapshot]:
+        """Release a reference the caller holds (from new() or acquire()) when the block ends."""
+        try:
+            yield snapshot
+        finally:
+            self.release(snapshot)
 
     def create(self, level_name: str) -> Snapshot:
         """A new, empty snapshot folder, referenced once by its creator."""

@@ -152,15 +152,17 @@ class OperationRunner:
 
     # World lane
 
-    async def _take_snapshot(self, op: Operation) -> Snapshot:
-        """Copy the world and the files a backup includes into a new snapshot. The caller holds the world lane."""
+    async def _take_snapshot(self, op: Operation, pending_upload: bool = False) -> Snapshot:
+        """
+        Copy the world and the files a backup includes into a new snapshot, which the caller then holds a reference
+        to. The caller holds the world lane.
+        """
         assert self.lanes.world.holder is op, 'a snapshot needs the world lane'
         status = self.server.status
         if status not in ('started', 'stopped') or (status == 'stopped' and self.server.running):
             raise OperationFailed(f'Cannot copy the world while the server is {status}')
 
-        snapshot = self.snapshots.create(world_files.level_name(self.server_path))
-        try:
+        with self.snapshots.new(world_files.level_name(self.server_path), pending_upload) as snapshot:
             # The same copy either way; only where the file list comes from differs
             if status == 'started':
                 op.step = 'copying the world (save hold)'
@@ -171,10 +173,6 @@ class OperationRunner:
                 files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, self.server_path)
                 await self.steps.copy_world(files, snapshot.path, self.server_path, self.limits.copy)
             await self.steps.copy_extras(snapshot.path, self.server_path)
-        except BaseException:
-            self.snapshots.discard(snapshot)
-            raise
-        self.snapshots.complete(snapshot)
         return snapshot
 
     async def backup_now(self) -> str:
@@ -186,13 +184,13 @@ class OperationRunner:
         assert op is not None, 'backup_now needs the world lane'
         snapshot = await self._take_snapshot(op)
         try:
-            async with self.lanes.upload.hold(op, 'uploading the backup'):
-                path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
+            with self.snapshots.using(snapshot):
+                async with self.lanes.upload.hold(op, 'uploading the backup'):
+                    path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
             self.last_backup = path
             return path
         finally:
             op.step = None
-            self.snapshots.release(snapshot)
 
     # Operations
 
@@ -200,25 +198,22 @@ class OperationRunner:
         snapshot: Snapshot | None = op.params.get('snapshot')  # Retrying an interrupted upload
         if snapshot is None:
             async with self.lanes.world.hold(op):
-                snapshot = await self._take_snapshot(op)
-                snapshot.mark_pending_upload(True)
+                snapshot = await self._take_snapshot(op, pending_upload=True)
 
-        try:
-            async with self.lanes.upload.hold(op, 'uploading'):
-                path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
-        except asyncio.CancelledError:
-            raise  # Keeps the pending-upload marker: uploaded after the next start
-        except asyncio.TimeoutError:
+        with self.snapshots.using(snapshot):
+            try:
+                async with self.lanes.upload.hold(op, 'uploading'):
+                    path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
+            except asyncio.CancelledError:
+                raise  # Keeps the pending-upload marker: uploaded after the next start
+            except asyncio.TimeoutError:
+                snapshot.mark_pending_upload(False)
+                raise OperationFailed(f'The upload took longer than {self.limits.upload:.0f}s')
+            except BaseException:
+                snapshot.mark_pending_upload(False)
+                raise
             snapshot.mark_pending_upload(False)
-            raise OperationFailed(f'The upload took longer than {self.limits.upload:.0f}s')
-        except BaseException:
-            snapshot.mark_pending_upload(False)
-            raise
-        finally:
-            self.snapshots.release(snapshot)
 
-        snapshot.mark_pending_upload(False)
-        self.snapshots.cleanup()
         self.last_backup = path
         return {'path': path, 'snapshot': snapshot.created_at.isoformat()}
 
@@ -230,7 +225,7 @@ class OperationRunner:
             async with self.lanes.world.hold(op):
                 snapshot = await self._take_snapshot(op)
 
-        try:
+        with self.snapshots.using(snapshot):
             async with self.lanes.render.hold(op, 'rendering'):
                 if self.server.status == 'started':
                     self.server.emit('broadcast.announcement', 'A Map Update is in progress. Expect reduced server performance.')
@@ -238,8 +233,6 @@ class OperationRunner:
                     layers = await asyncio.wait_for(self.steps.render(snapshot), self.limits.render)
                 except asyncio.TimeoutError:
                     raise OperationFailed(f'The map render took longer than {self.limits.render:.0f}s')
-        finally:
-            self.snapshots.release(snapshot)
 
         if layers.get('completed') and self.server.status == 'started':
             self.server.emit('broadcast.message', 'Map Update complete!')

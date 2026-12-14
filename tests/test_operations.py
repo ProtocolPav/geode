@@ -447,10 +447,19 @@ def test_lifecycle_operations_run_in_turn(stub):
         assert (await stop.wait()).state == 'succeeded'
         assert server.log == ['stop', 'start', 'stop']
 
-        failed = await runner.submit('stop', 'API').wait()  # already stopped
-        assert failed.state == 'failed'
-        assert runner.get(failed.id) is failed
-        assert [op['id'] for op in runner.describe()['recent']][0] == failed.id
+        with pytest.raises(OperationRefused, match='not running'):
+            runner.submit('stop', 'API')  # already stopped: refused at once, not queued to fail
+        assert runner.get(stop.id) is stop
+        assert [op['id'] for op in runner.describe()['recent']][0] == stop.id
+
+        start = runner.submit('start', 'API')
+        stop_after = runner.submit('stop', 'API')  # stopped now, but the queued start comes first: accepted
+        assert (await start.wait()).state == 'succeeded'
+        assert (await stop_after.wait()).state == 'succeeded'
+
+        assert (await runner.submit('start', 'API').wait()).state == 'succeeded'
+        with pytest.raises(OperationRefused, match='already running'):
+            runner.submit('start', 'API')
 
     run(scenario())
 

@@ -16,28 +16,34 @@ from src.routes.operations import accepted
 
 controls_blueprint = Blueprint('controls', '/controls')
 
+def submit(geode: Geode, kind: str, **params) -> sanic.HTTPResponse:
+    try:
+        return accepted(geode.operations.submit(kind, 'API', **params))
+    except OperationRefused as e:
+        raise SanicException(str(e), status_code=409)
+
+
 @controls_blueprint.post('/stop')
 @openapi.definition(response=[
     Response(OperationModel.doc_schema(), status=202, description="Stop queued; follow it with GET /operations/{id}"),
-    Response(status=409, description="Urgent stop refused: an update or restore is changing the server files"),
+    Response(status=409, description="The server is not running, or an urgent stop was refused: an update or restore "
+                                     "is changing the server files"),
 ])
 @openapi.parameter('urgent', bool, 'query', description=(
     'Stop now: go before everything queued, cancel the backup or map render copying the world (save resume is '
     'sent), and kill the server if it has not exited within 30 seconds. Refused during an update or restore.'))
 async def stop(request, geode: Geode):
     if request.args.get('urgent', '').lower() in ('1', 'true', 'yes'):
-        try:
-            return accepted(geode.operations.submit('stop', 'API', urgent=True))
-        except OperationRefused as e:
-            raise SanicException(str(e), status_code=409)
-    return accepted(geode.operations.submit('stop', 'API'))
+        return submit(geode, 'stop', urgent=True)
+    return submit(geode, 'stop')
 
 @controls_blueprint.post('/start')
 @openapi.definition(response=[
     Response(OperationModel.doc_schema(), status=202, description="Start queued; follow it with GET /operations/{id}"),
+    Response(status=409, description="The server is already running"),
 ])
 async def start(request, geode: Geode):
-    return accepted(geode.operations.submit('start', 'API'))
+    return submit(geode, 'start')
 
 @controls_blueprint.post('/kill')
 @openapi.definition(response=[

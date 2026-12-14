@@ -75,6 +75,7 @@ class OperationRunner:
         so it waits seconds at most, and every start, restart, update and restore still queued, which would start the
         server again. It is refused while an update or restore is changing the server's files.
         """
+        self._refuse_pointless(kind)
         holder = self.lanes.world.holder
         if kind == 'stop' and params.get('urgent') and holder and holder.kind in NOT_INTERRUPTIBLE:
             raise OperationRefused(f'A {holder.kind} ({holder.id}) is changing the server files and cannot be cut off. '
@@ -106,6 +107,17 @@ class OperationRunner:
                 queued.task.cancel()
             op.result = {'cancelled': [o.id for o in ([holder] if holder else []) + undone]}
         return op
+
+    def _refuse_pointless(self, kind: OperationKind):
+        """
+        Stopping a stopped server or starting a running one is refused at once, rather than queued to fail and alert
+        Discord. Unless an operation in the queue will change that first.
+        """
+        pending = {op.kind for op in self.active}
+        if kind == 'stop' and not self.server.running and not pending & set(STARTS_SERVER):
+            raise OperationRefused('The server is not running')
+        if kind == 'start' and self.server.running and not pending & {'stop', 'restart'}:
+            raise OperationRefused(f'The server is already running ({self.server.status})')
 
     def get(self, op_id: str) -> Operation | None:
         return next((op for op in [*self.active, *self.history] if op.id == op_id), None)

@@ -1,7 +1,7 @@
 """
 A backup, from start to finish:
 
-    world lane   1. take_snapshot: copy the world and the extra files into a new snapshot, marked pending-upload.
+    world lane   1. take_snapshot (steps.world_snapshot): copy the world and the extra files into a new snapshot, marked pending-upload.
                     Server running: save hold -> save query (the file list) -> copy -> save resume.
                     Server stopped: list the files on disk -> copy.
     upload lane  2. zip the snapshot and upload it (steps.archive), within limits.upload.
@@ -18,7 +18,7 @@ import asyncio
 from src.operations.context import Ctx
 from src.operations.models import Operation, OperationFailed
 from src.operations.snapshots import Snapshot
-from src.operations.steps import world_files
+from src.operations.steps.world_snapshot import take_snapshot
 
 
 async def run(op: Operation, ctx: Ctx) -> dict:
@@ -72,31 +72,3 @@ def upload_later(ctx: Ctx, snapshot: Snapshot, trigger: str) -> Operation:
     """
     snapshot.uploading = True
     return ctx.submit('backup', trigger, snapshot=snapshot)
-
-
-async def take_snapshot(op: Operation, ctx: Ctx, pending_upload: bool = False) -> Snapshot:
-    """
-    Copy the world and the files a backup includes into a new snapshot, which the caller then holds a reference
-    to. The caller holds the world lane. Map renders use this too.
-
-    With pending_upload, the snapshot is a backup the caller uploads (or hands to upload_later): it is marked
-    uploading from the start, so retry_uploads never queues it a second time meanwhile.
-    """
-    assert ctx.lanes.world.holder is op, 'a snapshot needs the world lane'
-    status = ctx.server.status
-    if status not in ('started', 'stopped') or (status == 'stopped' and ctx.server.running):
-        raise OperationFailed(f'Cannot copy the world while the server is {status}')
-
-    with ctx.snapshots.new(world_files.level_name(ctx.server_path), pending_upload) as snapshot:
-        snapshot.uploading = pending_upload
-        # The same copy either way; only where the file list comes from differs
-        if status == 'started':
-            op.step = 'copying the world (save hold)'
-            async with ctx.steps.hold_world(ctx.server, ctx.limits) as files:
-                await ctx.steps.copy_world(files, snapshot.path, ctx.server_path, ctx.limits.copy)
-        else:
-            op.step = 'copying the world from disk'
-            files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, ctx.server_path)
-            await ctx.steps.copy_world(files, snapshot.path, ctx.server_path, ctx.limits.disk_copy)
-        await ctx.steps.copy_extras(snapshot.path, ctx.server_path)
-    return snapshot

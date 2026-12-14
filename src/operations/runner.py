@@ -50,7 +50,6 @@ class OperationRunner:
         self.lanes = Lanes()
         self.active: list[Operation] = []
         self.history: deque[Operation] = deque(maxlen=HISTORY)
-        self.last_backup: str | None = None
         self.limits = limits
         self.steps = steps or Steps()
 
@@ -140,8 +139,6 @@ class OperationRunner:
     async def _run(self, op: Operation):
         try:
             result = await RUN[op.kind](op, self.ctx())
-            if op.kind == 'backup':
-                self.last_backup = result['path']
             op.result = result or {}
             op.state = 'succeeded'
             logger.info(f'{op.kind} {op.id} succeeded')

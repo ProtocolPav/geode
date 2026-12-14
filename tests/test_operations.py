@@ -119,7 +119,7 @@ def test_live_backup_copies_the_held_world_and_releases_the_hold(live):
             assert commands(live.dir) == ['save hold', 'save query', 'save query', 'save resume']
             assert not server.saving
             assert not runner.snapshots.latest().pending_upload
-            assert runner.last_backup == 'hourly/Test_1.zip'
+            assert op.result['path'] == 'hourly/Test_1.zip'
         finally:
             await server.kill()
 

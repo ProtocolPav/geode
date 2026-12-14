@@ -8,12 +8,14 @@ from typing import TYPE_CHECKING, Awaitable, Callable, Literal
 
 from sanic.log import logger, Colors
 
+from src.operations.context import Limits
+from src.operations.models import OperationFailed
+from src.operations.steps import server_life
 from src.operations.steps.server_files import copy_tree, replace
 
 if TYPE_CHECKING:
     from src.geode import Geode
 
-START_TIMEOUT = 15 * 60  # seconds an updated server gets to reach "started" (Endstone may download BDS first)
 SNAPSHOT_DIR = Path('../server/backups/update-rollback/')  # On the server volume, so it survives a crash mid-update
 LOAD_CHECK_DELAY = 30  # seconds after "started" before checking extensions loaded (plugins are enabled just after it)
 
@@ -50,11 +52,11 @@ class UpdateManager:
     backup: a local snapshot taken the way every backup is, put back from disk on rollback.
     """
 
-    def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, start_timeout: float = START_TIMEOUT,
+    def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, limits: Limits = Limits(),
                  load_check_delay: float = LOAD_CHECK_DELAY):
         self.geode = geode
         self.snapshot_dir = snapshot_dir
-        self.start_timeout = start_timeout
+        self.limits = limits
         self.load_check_delay = load_check_delay
         self.lock = asyncio.Lock()
         self.last_result: UpdateResult | None = None
@@ -155,9 +157,7 @@ class UpdateManager:
                 await self.runtime.install_versions(runtime_target)
             # Also with no extension changes: on Endstone this checks the plugins still fit the new version
             await self.extensions.install_versions(extension_target)
-            await self.server.start()
-            if not await self._wait_started():
-                raise UpdateFailed('The server did not start after the update')
+            await self._start('after the update')
             await self._check_extensions(result)
         except Exception as e:
             result.error = str(e)
@@ -173,7 +173,8 @@ class UpdateManager:
         try:
             if self.server.running:
                 await self.server.kill()
-            await self._wait_stopped()
+            await server_life.wait_for(lambda: not self.server.running and self.server.status == 'stopped',
+                                       self.limits.stop, 'The server did not stop')
 
             runtime_previous, extension_previous = self._split({key: previous.get(key) for key in target})
             if runtime_previous:
@@ -184,9 +185,7 @@ class UpdateManager:
                 await asyncio.to_thread(self._restore_snapshot)
             await restore_world()
 
-            await self.server.start()
-            if not await self._wait_started():
-                raise UpdateFailed('The server did not start after rolling back')
+            await self._start('after rolling back')
         except Exception as e:
             result.outcome = 'failed'
             result.error = f'{result.error}; rollback failed: {e}'
@@ -217,27 +216,13 @@ class UpdateManager:
             raise UpdateFailed(f'Strict extension(s) {", ".join(strict)} did not load')
 
     async def _stop(self):
-        await self.server.stop()
-        await self._wait_stopped()
+        await server_life.stop(self.server, self.limits.stop)
 
-    async def _wait_stopped(self, timeout: float = 120):
-        for _ in range(int(timeout * 10)):
-            if not self.server.running and self.server.status == 'stopped':
-                return
-            await asyncio.sleep(0.1)
-        raise UpdateFailed('The server did not stop')
-
-    async def _wait_started(self) -> bool:
-        """
-        True once the server reports started; False if its process exits first or it takes too long.
-        """
-        for _ in range(int(self.start_timeout * 10)):
-            if self.server.status == 'started':
-                return True
-            if not self.server.running:
-                return False
-            await asyncio.sleep(0.1)
-        return False
+    async def _start(self, when: str):
+        try:
+            await server_life.start(self.server, self.limits.start)
+        except OperationFailed as e:
+            raise UpdateFailed(f'{e} {when}') from None
 
     def _snapshot(self):
         if self.snapshot_dir.exists():

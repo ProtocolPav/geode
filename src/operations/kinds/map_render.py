@@ -9,7 +9,7 @@ A map render, from start to finish:
 import asyncio
 
 from src.operations.context import Ctx
-from src.operations.kinds.backup import take_snapshot
+from src.operations.steps.world_snapshot import take_snapshot
 from src.operations.models import Operation, OperationFailed
 
 

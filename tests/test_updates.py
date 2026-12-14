@@ -6,6 +6,8 @@ from unittest import mock
 
 import pytest
 
+from src.operations.context import Limits
+
 from src.runtimes.base import ServerRuntime
 from src.server import BedrockServer
 from src.updates import UpdateInProgress, UpdateManager
@@ -115,7 +117,7 @@ def setup(tmp_path, relay):
         server = BedrockServer(runtime, extensions or Extensions())
         server.status = 'stopped'
         geode = SimpleNamespace(server=server)
-        manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', start_timeout=5, load_check_delay=0)
+        manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', limits=Limits(start=5), load_check_delay=0)
         return manager, runtime, server
 
     backup = SimpleNamespace(error=None, server_running=None)

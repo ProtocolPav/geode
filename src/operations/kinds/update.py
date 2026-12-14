@@ -12,7 +12,8 @@ import asyncio
 from dataclasses import asdict
 
 from src.operations.context import Ctx
-from src.operations.kinds.backup import take_snapshot, upload_later
+from src.operations.kinds.backup import upload_later
+from src.operations.steps.world_snapshot import take_snapshot
 from src.operations.models import Operation, OperationFailed
 from src.operations.snapshots import Snapshot
 

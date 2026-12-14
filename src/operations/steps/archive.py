@@ -56,7 +56,7 @@ def _zip_and_upload(snapshot: Snapshot, backup_path: Path, stop: threading.Event
 
 async def upload_snapshot(snapshot: Snapshot, backup_path: Path = BACKUP_PATH) -> str:
     """
-    Zip a snapshot, upload it and return its path, as server_files.restore_backup takes it. Cancelled, the zip stops
+    Zip a snapshot, upload it and return its path, as server_files.downloaded_backup takes it. Cancelled, the zip stops
     at the next file and the operation waits for it, so the snapshot is not released while it is being read.
     """
     return await run_stoppable(_zip_and_upload, snapshot, backup_path)

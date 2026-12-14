@@ -25,7 +25,9 @@ class Steps:
     upload: Callable[..., Any] = archive.upload_snapshot
     # (snapshot) -> {'completed': [...], 'failed': [...]}
     render: Callable[..., Any] = unmined.render_snapshot
-    # (backup path) -> downloads a backup and puts its files in place
-    restore_backup: Callable[..., Any] = server_files.restore_backup
+    # (backup path) -> async context manager: downloads and unzips a backup, gives the folder
+    download_backup: Callable[..., Any] = server_files.downloaded_backup
+    # (folder, server_dir) -> puts a downloaded backup's files in place
+    put_backup_in_place: Callable[..., Any] = server_files.put_backup_in_place
     # (snapshot, server_dir) -> puts a local snapshot's files in place
     restore_snapshot: Callable[..., Any] = server_files.restore_snapshot

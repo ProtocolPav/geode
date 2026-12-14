@@ -302,11 +302,16 @@ def stub(tmp_path):
             runner.copies += 1
             server.log.append('copy')
             yield (('Test/db/000005.ldb', 8), ('Test/level.dat', 4))
+        @asynccontextmanager
+        async def download_backup(path):
+            server.log.append(f'download {path}')
+            yield path
         runner.steps = Steps(
             hold_world=hold_world,
             upload=Uploads(),
             render=mock.AsyncMock(return_value={'completed': ['overworld'], 'failed': []}),
-            restore_backup=mock.AsyncMock(side_effect=lambda path: server.log.append(f'restore {path}')),
+            download_backup=download_backup,
+            put_backup_in_place=mock.AsyncMock(side_effect=lambda folder, path: server.log.append(f'restore {folder}')),
         )
         return runner, server
 
@@ -403,7 +408,7 @@ def test_restore_backs_up_first_then_stops_restores_and_starts(stub):
         runner.steps.upload.release.clear()
         op = await runner.submit('restore', 'API', path='daily/Test_old.zip').wait()
         assert op.state == 'succeeded', op.error
-        assert server.log == ['copy', 'stop', 'restore daily/Test_old.zip', 'start']
+        assert server.log == ['copy', 'download daily/Test_old.zip', 'stop', 'restore daily/Test_old.zip', 'start']
 
         # The restore did not wait for the "before" backup's upload: it is a backup operation of its own
         upload = runner.get(op.result['backup_before_restore'])
@@ -690,10 +695,10 @@ def test_an_upload_finishing_during_a_restore_does_not_take_its_before_backup(st
         restore_started = asyncio.Event()
         finish_restore = asyncio.Event()
 
-        async def restore_backup(path):
+        async def put_backup_in_place(folder, server_path):
             restore_started.set()
             await finish_restore.wait()
-        runner.steps.restore_backup = restore_backup
+        runner.steps.put_backup_in_place = put_backup_in_place
 
         restore = runner.submit('restore', 'API', path='daily/Test_old.zip')
         await restore_started.wait()  # its "before" backup exists and is not uploaded yet
@@ -717,10 +722,10 @@ def test_a_cancelled_restore_releases_its_before_backup_for_the_next_start(stub)
         runner, server = stub()
         restoring = asyncio.Event()
 
-        async def restore_backup(path):
+        async def put_backup_in_place(folder, server_path):
             restoring.set()
             await asyncio.Event().wait()
-        runner.steps.restore_backup = restore_backup
+        runner.steps.put_backup_in_place = put_backup_in_place
         restore = runner.submit('restore', 'API', path='daily/Test_old.zip')
         await restoring.wait()
         await runner.cancel_all()
@@ -735,9 +740,14 @@ def test_a_cancelled_restore_releases_its_before_backup_for_the_next_start(stub)
 def test_a_failed_restore_still_uploads_its_before_backup(stub, alerts):
     async def scenario():
         runner, server = stub()
-        runner.steps.restore_backup = mock.AsyncMock(side_effect=OSError('backup not found'))
+        @asynccontextmanager
+        async def missing(path):
+            raise OSError('backup not found')
+            yield
+        runner.steps.download_backup = missing
         restore = await runner.submit('restore', 'API', path='daily/missing.zip').wait()
         assert restore.state == 'failed'
+        assert server.log == ['copy'] and server.running  # a missing backup changed nothing: never stopped
         upload = next(op for op in [*runner.active, *runner.history] if op.triggers == ['before restore'])
         assert (await upload.wait()).state == 'succeeded', upload.error
         assert all(s.refs == 0 for s in runner.snapshots.snapshots)

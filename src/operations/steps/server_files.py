@@ -8,7 +8,9 @@ import shutil
 import tempfile
 import threading
 import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import AsyncIterator
 
 from sanic.log import logger
 
@@ -125,17 +127,25 @@ def _download(backup_name: str, dst: Path, stop: threading.Event | None = None):
             zip_file.extract(member, dst / 'restoration')
 
 
-async def restore_backup(backup_name: str, server_path: Path = SERVER_PATH, backup_path: Path = BACKUP_PATH):
+@asynccontextmanager
+async def downloaded_backup(backup_name: str, backup_path: Path = BACKUP_PATH) -> AsyncIterator[Path]:
     """
-    Download a backup from the backup storage and put its files in place. The server must be stopped.
-    Cancelled while downloading, nothing has changed yet and it stops; once files are being put in place, it
-    finishes first, so a cancellation never leaves half a backup in place.
+    Download a backup from the backup storage and unzip it; the block gets the folder, deleted when it ends. Nothing
+    on the server changes, so the server can keep running meanwhile. A cancellation stops the unzip.
     """
     backup_path.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=backup_path) as temp_dir:
         temp = Path(temp_dir)
         await run_stoppable(_download, backup_name, temp)
-        await run_to_end(put_in_place, temp / 'restoration', server_path)
+        yield temp / 'restoration'
+
+
+async def put_backup_in_place(folder: Path, server_path: Path = SERVER_PATH):
+    """
+    Put a downloaded backup's files in place. The server must be stopped. A cancellation waits for it to finish, so
+    it never leaves half a backup in place.
+    """
+    await run_to_end(put_in_place, folder, server_path)
 
 
 async def restore_snapshot(snapshot: Snapshot, server_path: Path = SERVER_PATH):

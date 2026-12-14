@@ -8,10 +8,11 @@ from sanic.log import logger
 
 from src.handlers.relay import RelayHandler
 from src.operations.activity import ActivityTracker
-from src.operations.context import Limits
+from src.operations.context import Ctx, Limits
+from src.operations.kinds import RUN, backup
 from src.operations.models import Lanes, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import Snapshot, SnapshotStore
-from src.operations.steps import Steps, world_files
+from src.operations.steps import Steps
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
@@ -54,6 +55,10 @@ class OperationRunner:
     @property
     def server_path(self):
         return self.server.runtime.server_dir
+
+    def ctx(self) -> Ctx:
+        return Ctx(self.server, self.snapshots, self.activity, self.updates, self.steps, self.lanes, self.limits,
+                   self.submit)
 
     # Queue
 
@@ -107,7 +112,10 @@ class OperationRunner:
 
     async def _run(self, op: Operation):
         try:
-            result = await getattr(self, f'_{op.kind}')(op)
+            run = RUN.get(op.kind)
+            result = await (run(op, self.ctx()) if run else getattr(self, f'_{op.kind}')(op))
+            if op.kind == 'backup':
+                self.last_backup = result['path']
             op.result = result or {}
             op.state = 'succeeded'
             logger.info(f'{op.kind} {op.id} succeeded')
@@ -152,29 +160,6 @@ class OperationRunner:
 
     # World lane
 
-    async def _take_snapshot(self, op: Operation, pending_upload: bool = False) -> Snapshot:
-        """
-        Copy the world and the files a backup includes into a new snapshot, which the caller then holds a reference
-        to. The caller holds the world lane.
-        """
-        assert self.lanes.world.holder is op, 'a snapshot needs the world lane'
-        status = self.server.status
-        if status not in ('started', 'stopped') or (status == 'stopped' and self.server.running):
-            raise OperationFailed(f'Cannot copy the world while the server is {status}')
-
-        with self.snapshots.new(world_files.level_name(self.server_path), pending_upload) as snapshot:
-            # The same copy either way; only where the file list comes from differs
-            if status == 'started':
-                op.step = 'copying the world (save hold)'
-                async with self.steps.hold_world(self.server, self.limits) as files:
-                    await self.steps.copy_world(files, snapshot.path, self.server_path, self.limits.copy)
-            else:
-                op.step = 'copying the world from disk'
-                files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, self.server_path)
-                await self.steps.copy_world(files, snapshot.path, self.server_path, self.limits.copy)
-            await self.steps.copy_extras(snapshot.path, self.server_path)
-        return snapshot
-
     async def backup_now(self) -> str:
         """
         For an operation that holds the world lane (update, restore): back up right away, skipping the queue, and
@@ -182,7 +167,7 @@ class OperationRunner:
         """
         op = self.lanes.world.holder
         assert op is not None, 'backup_now needs the world lane'
-        snapshot = await self._take_snapshot(op)
+        snapshot = await backup.take_snapshot(op, self.ctx())
         try:
             with self.snapshots.using(snapshot):
                 async with self.lanes.upload.hold(op, 'uploading the backup'):
@@ -194,36 +179,13 @@ class OperationRunner:
 
     # Operations
 
-    async def _backup(self, op: Operation) -> dict:
-        snapshot: Snapshot | None = op.params.get('snapshot')  # Retrying an interrupted upload
-        if snapshot is None:
-            async with self.lanes.world.hold(op):
-                snapshot = await self._take_snapshot(op, pending_upload=True)
-
-        with self.snapshots.using(snapshot):
-            try:
-                async with self.lanes.upload.hold(op, 'uploading'):
-                    path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
-            except asyncio.CancelledError:
-                raise  # Keeps the pending-upload marker: uploaded after the next start
-            except asyncio.TimeoutError:
-                snapshot.mark_pending_upload(False)
-                raise OperationFailed(f'The upload took longer than {self.limits.upload:.0f}s')
-            except BaseException:
-                snapshot.mark_pending_upload(False)
-                raise
-            snapshot.mark_pending_upload(False)
-
-        self.last_backup = path
-        return {'path': path, 'snapshot': snapshot.created_at.isoformat()}
-
     async def _map_render(self, op: Operation) -> dict:
         latest = self.snapshots.latest()
         if latest and not self.activity.changed_since(latest.created_at):
             snapshot = self.snapshots.acquire(latest)
         else:
             async with self.lanes.world.hold(op):
-                snapshot = await self._take_snapshot(op)
+                snapshot = await backup.take_snapshot(op, self.ctx())
 
         with self.snapshots.using(snapshot):
             async with self.lanes.render.hold(op, 'rendering'):

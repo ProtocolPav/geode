@@ -1,4 +1,13 @@
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from src.operations.activity import ActivityTracker
+    from src.operations.models import Lanes, Operation
+    from src.operations.snapshots import SnapshotStore
+    from src.operations.steps import Steps
+    from src.server import BedrockServer
+    from src.updates import UpdateManager
 
 
 @dataclass(frozen=True)
@@ -28,3 +37,20 @@ class Limits:
     def resume(self) -> float:
         """From save hold until save resume must be confirmed: the steps in between, plus slack."""
         return self.hold + self.query + self.copy + self.resume_margin
+
+
+@dataclass
+class Ctx:
+    """What an operation works with: given to every operation in src.operations.kinds by the runner."""
+    server: 'BedrockServer'
+    snapshots: 'SnapshotStore'
+    activity: 'ActivityTracker'
+    updates: 'UpdateManager | None'
+    steps: 'Steps'
+    lanes: 'Lanes'
+    limits: Limits
+    submit: 'Callable[..., Operation]'  # queue another operation (OperationRunner.submit)
+
+    @property
+    def server_path(self):
+        return self.server.runtime.server_dir

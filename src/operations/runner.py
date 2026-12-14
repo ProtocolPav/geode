@@ -2,17 +2,16 @@ import asyncio
 from collections import deque
 from datetime import datetime
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from sanic.log import logger
 
 from src.handlers.relay import RelayHandler
 from src.operations.activity import ActivityTracker
 from src.operations.context import Limits
-from src.operations.models import Lane, Operation, OperationFailed, OperationKind, OperationRefused
+from src.operations.models import Lanes, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import Snapshot, SnapshotStore
-from src.operations.steps import archive, save_hold, unmined, world_files
-from src.operations.steps.restore_files import RestorationHandler
+from src.operations.steps import Steps, world_files
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
@@ -40,24 +39,17 @@ class OperationRunner:
     """
 
     def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', snapshots: SnapshotStore | None = None,
-                 activity: ActivityTracker | None = None, limits: Limits = Limits()):
+                 activity: ActivityTracker | None = None, limits: Limits = Limits(), steps: Steps | None = None):
         self.server = server
         self.updates = updates
         self.snapshots = snapshots or SnapshotStore()
         self.activity = activity or ActivityTracker(server)
-        self.world = Lane('world')
-        self.upload = Lane('upload')
-        self.render = Lane('render')
+        self.lanes = Lanes()
         self.active: list[Operation] = []
         self.history: deque[Operation] = deque(maxlen=HISTORY)
         self.last_backup: str | None = None
-
-        # The steps, replaceable in tests
-        self.copy_live_world: Callable[..., Awaitable[tuple]] = save_hold.copy_live_world
-        self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = archive.upload_snapshot
-        self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = unmined.render_snapshot
-        self.restore_files: Callable[[str], Awaitable[None]] = lambda path: RestorationHandler(path).restore_backup()
         self.limits = limits
+        self.steps = steps or Steps()
 
     @property
     def server_path(self):
@@ -73,7 +65,7 @@ class OperationRunner:
         An urgent stop (urgent=True) goes before everything queued and cancels the operation holding the world lane,
         so it waits seconds at most. It is refused while an update or restore is changing the server's files.
         """
-        holder = self.world.holder
+        holder = self.lanes.world.holder
         if kind == 'stop' and params.get('urgent') and holder and holder.kind in NOT_INTERRUPTIBLE:
             raise OperationRefused(f'A {holder.kind} ({holder.id}) is changing the server files and cannot be cut off. '
                                    f'Wait for it, or kill the server.')
@@ -105,7 +97,7 @@ class OperationRunner:
     def describe(self) -> dict:
         lanes = {lane.name: {'holder': lane.holder.id if lane.holder else None,
                              'waiting': [op.id for op in lane.waiting()]}
-                 for lane in (self.world, self.upload, self.render)}
+                 for lane in self.lanes.all()}
         return {
             'active': [op.describe() for op in self.active],
             'recent': [op.describe() for op in reversed(self.history)],
@@ -162,21 +154,23 @@ class OperationRunner:
 
     async def _take_snapshot(self, op: Operation) -> Snapshot:
         """Copy the world and the files a backup includes into a new snapshot. The caller holds the world lane."""
-        assert self.world.holder is op, 'a snapshot needs the world lane'
+        assert self.lanes.world.holder is op, 'a snapshot needs the world lane'
         status = self.server.status
         if status not in ('started', 'stopped') or (status == 'stopped' and self.server.running):
             raise OperationFailed(f'Cannot copy the world while the server is {status}')
 
         snapshot = self.snapshots.create(world_files.level_name(self.server_path))
         try:
+            # The same copy either way; only where the file list comes from differs
             if status == 'started':
                 op.step = 'copying the world (save hold)'
-                await self.copy_live_world(self.server, snapshot.path, self.limits)
+                async with self.steps.hold_world(self.server, self.limits) as files:
+                    await self.steps.copy_world(files, snapshot.path, self.server_path, self.limits.copy)
             else:
                 op.step = 'copying the world from disk'
                 files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, self.server_path)
-                await world_files.copy_files(files, snapshot.path, self.server_path, self.limits.copy)
-            await asyncio.to_thread(world_files.copy_extras, snapshot.path, self.server_path)
+                await self.steps.copy_world(files, snapshot.path, self.server_path, self.limits.copy)
+            await self.steps.copy_extras(snapshot.path, self.server_path)
         except BaseException:
             self.snapshots.discard(snapshot)
             raise
@@ -188,12 +182,12 @@ class OperationRunner:
         For an operation that holds the world lane (update, restore): back up right away, skipping the queue, and
         return the backup's path.
         """
-        op = self.world.holder
+        op = self.lanes.world.holder
         assert op is not None, 'backup_now needs the world lane'
         snapshot = await self._take_snapshot(op)
         try:
-            async with self.upload.hold(op, 'uploading the backup'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.limits.upload)
+            async with self.lanes.upload.hold(op, 'uploading the backup'):
+                path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
             self.last_backup = path
             return path
         finally:
@@ -205,13 +199,13 @@ class OperationRunner:
     async def _backup(self, op: Operation) -> dict:
         snapshot: Snapshot | None = op.params.get('snapshot')  # Retrying an interrupted upload
         if snapshot is None:
-            async with self.world.hold(op):
+            async with self.lanes.world.hold(op):
                 snapshot = await self._take_snapshot(op)
                 snapshot.mark_pending_upload(True)
 
         try:
-            async with self.upload.hold(op, 'uploading'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.limits.upload)
+            async with self.lanes.upload.hold(op, 'uploading'):
+                path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
         except asyncio.CancelledError:
             raise  # Keeps the pending-upload marker: uploaded after the next start
         except asyncio.TimeoutError:
@@ -233,15 +227,15 @@ class OperationRunner:
         if latest and not self.activity.changed_since(latest.created_at):
             snapshot = self.snapshots.acquire(latest)
         else:
-            async with self.world.hold(op):
+            async with self.lanes.world.hold(op):
                 snapshot = await self._take_snapshot(op)
 
         try:
-            async with self.render.hold(op, 'rendering'):
+            async with self.lanes.render.hold(op, 'rendering'):
                 if self.server.status == 'started':
                     self.server.emit('broadcast.announcement', 'A Map Update is in progress. Expect reduced server performance.')
                 try:
-                    layers = await asyncio.wait_for(self.render_snapshot(snapshot), self.limits.render)
+                    layers = await asyncio.wait_for(self.steps.render(snapshot), self.limits.render)
                 except asyncio.TimeoutError:
                     raise OperationFailed(f'The map render took longer than {self.limits.render:.0f}s')
         finally:
@@ -254,12 +248,12 @@ class OperationRunner:
         return {**layers, 'snapshot': snapshot.created_at.isoformat()}
 
     async def _start(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'starting the server'):
+        async with self.lanes.world.hold(op, 'starting the server'):
             await self._start_server()
         return {}
 
     async def _stop(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'stopping the server'):
+        async with self.lanes.world.hold(op, 'stopping the server'):
             if op.params.get('urgent'):
                 if not self.server.running:
                     raise OperationFailed('The server is not running')
@@ -268,7 +262,7 @@ class OperationRunner:
         return {}
 
     async def _restart(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'stopping the server'):
+        async with self.lanes.world.hold(op, 'stopping the server'):
             await self._stop_server()
             op.step = 'starting the server'
             await self._start_server()
@@ -276,19 +270,19 @@ class OperationRunner:
 
     async def _restore(self, op: Operation) -> dict:
         path = op.params['path']
-        async with self.world.hold(op, 'backing up the current world'):
+        async with self.lanes.world.hold(op, 'backing up the current world'):
             before = await self.backup_now()
             if self.server.running:
                 op.step = 'stopping the server'
                 await self._stop_server()
             op.step = 'restoring the backup'
-            await self.restore_files(path)
+            await self.steps.restore_backup(path)
             op.step = 'starting the server'
             await self._start_server()
         return {'restored': path, 'backup_before_restore': before}
 
     async def _update(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'updating'):
+        async with self.lanes.world.hold(op, 'updating'):
             result = await self.updates.apply()
         details = asdict(result)
         if result.outcome in ('failed', 'rolled_back'):

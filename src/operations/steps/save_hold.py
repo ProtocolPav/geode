@@ -4,11 +4,11 @@ Every wait has a time limit, and the hold is always released, so a save hold can
 """
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, AsyncIterator
 
 from sanic.log import logger
 
-from src.operations.steps.world_files import copy_files
 from src.operations.context import Limits
 from src.operations.models import OperationFailed
 
@@ -18,10 +18,17 @@ if TYPE_CHECKING:
 QUERY_RETRY = 1  # seconds between save queries while BDS reports "A previous save has not been completed"
 
 
-async def copy_live_world(server: 'BedrockServer', dst, limits: Limits = Limits()) -> tuple:
+@asynccontextmanager
+async def held_world(server: 'BedrockServer', limits: Limits) -> AsyncIterator[tuple]:
     """
-    Copy the running server's world into dst through a save hold. Returns the file list save query gave.
-    Raises OperationFailed when a step overruns or the server stops; the hold is released either way.
+    Hold the running server's saves for the duration of the block, which gets the file list save query gave:
+    (path relative to worlds/, length) pairs, the files as they are while the hold lasts.
+
+        async with held_world(server, limits) as files:
+            ...copy the files...
+
+    Raises OperationFailed when a step overruns or the server stops. When the block ends, however it ends, save
+    resume is sent and confirmed, so a hold never outlives its operation.
     """
     resume_deadline = time.monotonic() + limits.resume
     server.saving = True  # The backup parsers only run while this is set
@@ -30,9 +37,7 @@ async def copy_live_world(server: 'BedrockServer', dst, limits: Limits = Limits(
         await server.send_command('save hold')
         await _wait(acknowledged, limits.hold, 'save hold was not acknowledged')
 
-        file_list = await _query(server, limits.query)
-        await copy_files(file_list, dst, server.runtime.server_dir, limits.copy)
-        return file_list
+        yield await _query(server, limits.query)
     finally:
         try:
             await _resume(server, resume_deadline, limits)

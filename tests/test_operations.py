@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from src.operations.context import Limits
 from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
+from src.operations.steps import Steps
 from src.server import BedrockServer
 from tests.test_lifecycle import FakeRuntime, wait_for
 
@@ -89,8 +91,7 @@ def live(tmp_path, relay):
         server = BedrockServer(SavingRuntime(server_dir))
         server.status = 'stopped'
         runner = OperationRunner(server, updates=None, snapshots=SnapshotStore(tmp_path / 'snapshots'),
-                                 activity=ActivityTracker(server))
-        runner.upload_snapshot = Uploads()
+                                 activity=ActivityTracker(server), steps=Steps(upload=Uploads()))
         await runner.submit('start', 'test').wait()
         assert server.status == 'started'
         return runner, server
@@ -109,7 +110,7 @@ def test_live_backup_copies_the_held_world_and_releases_the_hold(live):
             op = await runner.submit('backup', 'test').wait()
             assert op.state == 'succeeded', op.error
             assert op.result['path'] == 'hourly/Test_1.zip'
-            files = runner.upload_snapshot.seen[0]
+            files = runner.steps.upload.seen[0]
             assert files['worlds/Test/db/000005.ldb'] == 'abcd'  # truncated to what save query listed
             assert files['worlds/Test/level.dat'] == 'xyz'
             assert files['server.properties'] == 'level-name=Test\n'
@@ -135,7 +136,7 @@ def test_unconfirmed_resume_is_sent_again_then_fails_and_alerts(live, alerts):
             assert 'save resume' in op.error
             assert commands(live.dir).count('save resume') == 2
             assert not server.saving
-            assert runner.world.holder is None
+            assert runner.lanes.world.holder is None
             assert runner.snapshots.latest() is None  # the copy is thrown away
             alerts.assert_awaited_once()
         finally:
@@ -173,7 +174,7 @@ def test_server_exit_during_a_hold_fails_the_operation_instead_of_hanging(live):
         assert op.state == 'failed'
         assert 'exited' in op.error
         assert not server.saving
-        assert runner.world.holder is None
+        assert runner.lanes.world.holder is None
 
         # Nothing is stuck: the server starts again through the runner
         assert (await runner.submit('start', 'test').wait()).state == 'succeeded'
@@ -224,7 +225,7 @@ def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
             assert asyncio.get_running_loop().time() - started < runner.limits.cancelled_resume + 1
             assert commands(live.dir) == ['save hold', 'save resume']
             assert not server.saving
-            assert runner.world.holder is None
+            assert runner.lanes.world.holder is None
         finally:
             await server.kill()
 
@@ -291,16 +292,17 @@ def stub(tmp_path):
                                  activity=Activity(changed))
         runner.copies = 0
 
-        async def copy(srv, dst, limits=None):
+        @asynccontextmanager
+        async def hold_world(srv, limits):
             runner.copies += 1
             server.log.append('copy')
-            files = (('Test/db/000005.ldb', 8), ('Test/level.dat', 4))
-            await asyncio.to_thread(copy_world, files, dst, server_dir)
-            return files
-        runner.copy_live_world = copy
-        runner.upload_snapshot = Uploads()
-        runner.render_snapshot = mock.AsyncMock(return_value={'completed': ['overworld'], 'failed': []})
-        runner.restore_files = mock.AsyncMock(side_effect=lambda path: server.log.append(f'restore {path}'))
+            yield (('Test/db/000005.ldb', 8), ('Test/level.dat', 4))
+        runner.steps = Steps(
+            hold_world=hold_world,
+            upload=Uploads(),
+            render=mock.AsyncMock(return_value={'completed': ['overworld'], 'failed': []}),
+            restore_backup=mock.AsyncMock(side_effect=lambda path: server.log.append(f'restore {path}')),
+        )
         return runner, server
 
     return make
@@ -309,13 +311,13 @@ def stub(tmp_path):
 def test_requests_join_a_queued_operation(stub):
     async def scenario():
         runner, server = stub()
-        runner.upload_snapshot.release.clear()
+        runner.steps.upload.release.clear()
         first = runner.submit('backup', 'schedule')
-        await runner.upload_snapshot.started.wait()  # first holds the upload lane
+        await runner.steps.upload.started.wait()  # first holds the upload lane
 
         second = runner.submit('backup', 'API')
         third = runner.submit('backup', 'player left')
-        await wait_for(lambda: runner.upload.waiting())  # second has its snapshot and waits to upload
+        await wait_for(lambda: runner.lanes.upload.waiting())  # second has its snapshot and waits to upload
         fourth = runner.submit('backup', 'API')
         assert second is not first and third is second
         assert fourth is not second and fourth.state == 'queued'
@@ -324,7 +326,7 @@ def test_requests_join_a_queued_operation(stub):
         assert runner.submit('map_render', 'API') is render
         assert render.triggers == ['schedule', 'API']
 
-        runner.upload_snapshot.release.set()
+        runner.steps.upload.release.set()
         for op in (first, second, fourth, render):
             assert (await op.wait()).state == 'succeeded', op.error
         assert second.triggers == ['API', 'player left']
@@ -335,15 +337,15 @@ def test_requests_join_a_queued_operation(stub):
 def test_stop_waits_for_the_world_step_but_not_for_an_upload(stub):
     async def scenario():
         runner, server = stub()
-        runner.upload_snapshot.release.clear()
+        runner.steps.upload.release.clear()
         backup = runner.submit('backup', 'schedule')
-        await runner.upload_snapshot.started.wait()
+        await runner.steps.upload.started.wait()
 
         stop = await asyncio.wait_for(runner.submit('stop', 'API').wait(), 2)
         assert stop.state == 'succeeded'
         assert backup.state == 'running' and backup.step == 'uploading'
 
-        runner.upload_snapshot.release.set()
+        runner.steps.upload.release.set()
         assert (await backup.wait()).state == 'succeeded'
         assert server.log == ['copy', 'stop']
 
@@ -370,7 +372,7 @@ def test_render_reuses_the_latest_snapshot_when_nobody_played(stub):
 def test_render_with_no_layer_rendered_fails(stub, alerts):
     async def scenario():
         runner, server = stub()
-        runner.render_snapshot.return_value = {'completed': [], 'failed': ['overworld']}
+        runner.steps.render.return_value = {'completed': [], 'failed': ['overworld']}
         op = await runner.submit('map_render', 'test').wait()
         assert op.state == 'failed' and 'overworld' in op.error
         alerts.assert_awaited_once()
@@ -385,7 +387,7 @@ def test_stopped_server_is_backed_up_from_disk(stub):
         op = await runner.submit('backup', 'API').wait()
         assert op.state == 'succeeded', op.error
         assert runner.copies == 0
-        assert runner.upload_snapshot.seen[0]['worlds/Test/db/000005.ldb'] == 'abcdefgh'
+        assert runner.steps.upload.seen[0]['worlds/Test/db/000005.ldb'] == 'abcdefgh'
 
     run(scenario())
 
@@ -404,9 +406,9 @@ def test_restore_backs_up_first_then_stops_restores_and_starts(stub):
 def test_preemption_cancels_an_upload_and_it_is_retried_after_the_next_start(stub, tmp_path):
     async def scenario():
         runner, server = stub()
-        runner.upload_snapshot.release.clear()
+        runner.steps.upload.release.clear()
         op = runner.submit('backup', 'schedule')
-        await runner.upload_snapshot.started.wait()
+        await runner.steps.upload.started.wait()
 
         await runner.cancel_all()
         assert op.state == 'cancelled'
@@ -446,10 +448,12 @@ def test_lifecycle_operations_run_in_turn(stub):
 
 def blocking_copy(runner, server):
     """A world copy that never finishes on its own, like one stuck on save query."""
-    async def copy(srv, dst, limits=None):
+    @asynccontextmanager
+    async def hold_world(srv, limits):
         server.log.append('copy')
         await asyncio.Event().wait()
-    runner.copy_live_world = copy
+        yield ()
+    runner.steps.hold_world = hold_world
 
 
 def test_urgent_stop_cancels_the_world_step_and_goes_first(stub):
@@ -509,7 +513,7 @@ def test_urgent_stop_is_refused_during_an_update(stub):
         runner.updates = SimpleNamespace(apply=apply)
         with mock.patch('src.operations.runner.asdict', lambda result: {'outcome': result.outcome}):
             update = runner.submit('update', 'API')
-            await wait_for(lambda: runner.world.holder is update)
+            await wait_for(lambda: runner.lanes.world.holder is update)
             with pytest.raises(OperationRefused, match='update'):
                 runner.submit('stop', 'API', urgent=True)
             assert not update.task.cancelled()

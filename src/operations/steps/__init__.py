@@ -2,3 +2,29 @@
 The low-level work operations are made of, grouped by what it works on. Nothing here knows about the queue or the
 lanes: operations in src.operations.kinds call these steps in order.
 """
+
+import asyncio
+from dataclasses import dataclass
+from typing import Any, Callable
+
+from src.operations.steps import archive, save_hold, unmined, world_files
+from src.operations.steps.restore_files import RestorationHandler
+
+
+@dataclass
+class Steps:
+    """
+    The steps operations call, as one replaceable set: tests pass stand-ins instead of patching modules.
+    """
+    # (server, limits) -> async context manager holding saves, giving the file list
+    hold_world: Callable[..., Any] = save_hold.held_world
+    # (file_list, dst, server_dir, timeout) -> copies world files, stoppable
+    copy_world: Callable[..., Any] = world_files.copy_files
+    # (dst, server_dir) -> copies the packs and server files a backup includes
+    copy_extras: Callable[..., Any] = lambda dst, server_dir: asyncio.to_thread(world_files.copy_extras, dst, server_dir)
+    # (snapshot) -> zips and uploads, returns the backup's path
+    upload: Callable[..., Any] = archive.upload_snapshot
+    # (snapshot) -> {'completed': [...], 'failed': [...]}
+    render: Callable[..., Any] = unmined.render_snapshot
+    # (backup path) -> downloads a backup and puts its files in place
+    restore_backup: Callable[..., Any] = lambda path: RestorationHandler(path).restore_backup()

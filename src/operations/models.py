@@ -119,5 +119,16 @@ class Lane:
                 return
 
 
+@dataclass
+class Lanes:
+    """The three lanes: world (the live world or the whole server), upload, render."""
+    world: Lane = field(default_factory=lambda: Lane('world'))
+    upload: Lane = field(default_factory=lambda: Lane('upload'))
+    render: Lane = field(default_factory=lambda: Lane('render'))
+
+    def all(self) -> tuple[Lane, Lane, Lane]:
+        return self.world, self.upload, self.render
+
+
 class ServerStopped(OperationFailed):
     """The server process exited while an operation was waiting for its output."""

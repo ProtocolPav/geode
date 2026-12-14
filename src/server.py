@@ -298,8 +298,10 @@ class BedrockServer:
         Tell Discord and kick the online players before a preemption stop. Each step gets `timeout` seconds, so an
         unreachable Nexuscore cannot eat the time the stop needs. Stopping is up to the caller (Geode.preempt).
         """
+        async def relay():
+            await RelayHandler.relay_preemption(await self.api.get())  # The token fetch counts too
         try:
-            await asyncio.wait_for(RelayHandler.relay_preemption(await self.api.get()), timeout)
+            await asyncio.wait_for(relay(), timeout)
         except Exception as e:
             logger.error(f'Could not relay the preemption: {e!r}')
 

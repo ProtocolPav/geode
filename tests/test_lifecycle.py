@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 import os
 from pathlib import Path
 from unittest import mock
@@ -146,6 +147,7 @@ def test_preemption_announcement_cannot_hang_on_nexuscore(tmp_path, relay):
             await asyncio.sleep(60)
         relay.relay_preemption = hang
         server.online_players = hang
+        server.api = SimpleNamespace(get=hang)  # even fetching the Nexuscore token hangs
 
         await asyncio.wait_for(server.announce_preemption(timeout=0.2), 2)
         assert server.status == 'started'  # stopping is Geode.preempt's job

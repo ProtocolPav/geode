@@ -125,7 +125,6 @@ class OperationRunner:
             op.state = 'failed'
             op.error = str(e) or e.__class__.__name__
             logger.error(f'{op.kind} {op.id} failed: {op.error}')
-            await self._alert(op)
         finally:
             op.step = None
             op.finished_at = datetime.now()
@@ -133,6 +132,8 @@ class OperationRunner:
                 self.active.remove(op)
             self.history.append(op)
             op.done.set()
+        if op.state == 'failed':
+            await self._alert(op)  # After the operation is closed: a slow Discord never holds it open
 
     def _never_ran(self, op: Operation):
         """
@@ -154,8 +155,10 @@ class OperationRunner:
         logger.warning(f'{op.kind} {op.id} was cancelled before it started')
 
     async def _alert(self, op: Operation):
-        try:
+        async def relay():
             await RelayHandler.relay_operation_failed(await self.server.api.get(), op.kind, op.error)
+        try:
+            await asyncio.wait_for(relay(), self.limits.alert)
         except Exception as e:
             logger.error(f'Could not send the failure alert to Discord: {e}')
 

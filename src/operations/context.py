@@ -29,6 +29,7 @@ class Limits:
     start: float = 15 * 60  # Endstone may download BDS first
     stop: float = 2 * 60
     urgent_stop: float = 30  # an urgent stop kills the server after this
+    alert: float = 10  # posting a failed operation to Discord
     # Preemption (about 30s of warning in all)
     cancel_grace: float = 5  # cancelled operations clean up (save resume)
     preempt_stop: float = 15  # the server exits before it is killed

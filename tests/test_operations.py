@@ -744,3 +744,20 @@ def test_a_render_after_a_restore_takes_a_new_snapshot(stub):
         assert runner.copies == 2  # not the pre-restore snapshot
 
     run(scenario())
+
+
+def test_a_slow_failure_alert_does_not_hold_the_operation_open(stub, alerts):
+    async def scenario():
+        runner, server = stub()
+        runner.limits = Limits(alert=0.2)
+
+        async def hang(*args):
+            await asyncio.sleep(60)
+        alerts.side_effect = hang
+        runner.steps.render.return_value = {'completed': [], 'failed': ['overworld']}
+        op = runner.submit('map_render', 'API')  # fails
+        await asyncio.wait_for(op.wait(), 1)
+        assert op.state == 'failed' and op not in runner.active
+        await asyncio.wait_for(op.task, 1)  # and the alert gives up after limits.alert
+
+    run(scenario())

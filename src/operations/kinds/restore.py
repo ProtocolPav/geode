@@ -32,6 +32,7 @@ async def run(op: Operation, ctx: Ctx) -> dict:
             await server_life.start(ctx.server, ctx.limits.start)
     except asyncio.CancelledError:
         if before:
+            before.uploading = False
             ctx.snapshots.release(before)  # Keeps its pending-upload marker: uploaded after the next start
         raise
     except BaseException:

@@ -34,6 +34,7 @@ async def run(op: Operation, ctx: Ctx) -> dict:
             result = await ctx.updates.apply(back_up, restore_world)
     except asyncio.CancelledError:
         if before:
+            before.uploading = False
             ctx.snapshots.release(before)  # Keeps its pending-upload marker: uploaded after the next start
         raise
     except BaseException:

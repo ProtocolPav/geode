@@ -664,3 +664,69 @@ def test_an_operation_cancelled_before_it_starts_is_closed_and_releases_its_snap
         assert first.state == 'cancelled'
 
     run(scenario())
+
+
+def test_an_upload_finishing_during_a_restore_does_not_take_its_before_backup(stub):
+    async def scenario():
+        runner, server = stub()
+        uploads = runner.steps.upload
+        uploads.release.clear()
+        first = runner.submit('backup', 'schedule')
+        await uploads.started.wait()  # holds the upload lane
+
+        restore_started = asyncio.Event()
+        finish_restore = asyncio.Event()
+
+        async def restore_backup(path):
+            restore_started.set()
+            await finish_restore.wait()
+        runner.steps.restore_backup = restore_backup
+
+        restore = runner.submit('restore', 'API', path='daily/Test_old.zip')
+        await restore_started.wait()  # its "before" backup exists and is not uploaded yet
+        uploads.release.set()
+        assert (await first.wait()).state == 'succeeded'
+        await asyncio.sleep(0.05)
+        assert runner.find('backup') is None  # the finished upload did not queue the restore's backup
+
+        finish_restore.set()
+        assert (await restore.wait()).state == 'succeeded', restore.error
+        upload = runner.get(restore.result['backup_before_restore'])
+        assert (await upload.wait()).state == 'succeeded', upload.error
+        assert len(uploads.seen) == 2
+        assert all(s.refs == 0 for s in runner.snapshots.snapshots)
+
+    run(scenario())
+
+
+def test_a_cancelled_restore_releases_its_before_backup_for_the_next_start(stub):
+    async def scenario():
+        runner, server = stub()
+        restoring = asyncio.Event()
+
+        async def restore_backup(path):
+            restoring.set()
+            await asyncio.Event().wait()
+        runner.steps.restore_backup = restore_backup
+        restore = runner.submit('restore', 'API', path='daily/Test_old.zip')
+        await restoring.wait()
+        await runner.cancel_all()
+        assert restore.state == 'cancelled'
+        before = runner.snapshots.latest()
+        assert before.refs == 0 and not before.uploading and before.pending_upload
+        assert runner.find('backup') is None  # uploaded after the next start instead
+
+    run(scenario())
+
+
+def test_a_failed_restore_still_uploads_its_before_backup(stub, alerts):
+    async def scenario():
+        runner, server = stub()
+        runner.steps.restore_backup = mock.AsyncMock(side_effect=OSError('backup not found'))
+        restore = await runner.submit('restore', 'API', path='daily/missing.zip').wait()
+        assert restore.state == 'failed'
+        upload = next(op for op in [*runner.active, *runner.history] if op.triggers == ['before restore'])
+        assert (await upload.wait()).state == 'succeeded', upload.error
+        assert all(s.refs == 0 for s in runner.snapshots.snapshots)
+
+    run(scenario())

@@ -26,7 +26,6 @@ async def run(op: Operation, ctx: Ctx) -> dict:
     if snapshot is None:
         async with ctx.lanes.world.hold(op):
             snapshot = await take_snapshot(op, ctx, pending_upload=True)
-            snapshot.uploading = True
     retrying_a_failure = snapshot.upload_failed
 
     try:
@@ -79,6 +78,9 @@ async def take_snapshot(op: Operation, ctx: Ctx, pending_upload: bool = False) -
     """
     Copy the world and the files a backup includes into a new snapshot, which the caller then holds a reference
     to. The caller holds the world lane. Map renders use this too.
+
+    With pending_upload, the snapshot is a backup the caller uploads (or hands to upload_later): it is marked
+    uploading from the start, so retry_uploads never queues it a second time meanwhile.
     """
     assert ctx.lanes.world.holder is op, 'a snapshot needs the world lane'
     status = ctx.server.status
@@ -86,6 +88,7 @@ async def take_snapshot(op: Operation, ctx: Ctx, pending_upload: bool = False) -
         raise OperationFailed(f'Cannot copy the world while the server is {status}')
 
     with ctx.snapshots.new(world_files.level_name(ctx.server_path), pending_upload) as snapshot:
+        snapshot.uploading = pending_upload
         # The same copy either way; only where the file list comes from differs
         if status == 'started':
             op.step = 'copying the world (save hold)'

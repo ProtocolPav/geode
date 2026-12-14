@@ -99,8 +99,8 @@ async def init_handler(application: Sanic):
 
 @app.before_server_stop
 async def stop_handler(application: Sanic):
-    handler.server.emit('preemption')
     application.ctx.preemption = True
+    await handler.preempt()
     while handler.server.status != 'stopped':
         await asyncio.sleep(1)
 

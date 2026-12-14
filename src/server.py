@@ -23,6 +23,7 @@ from sanic.log import logger, Colors
 from src.handlers.relay import RelayHandler
 from src.handlers.config import ConfigHandler
 from src.operations.models import ServerStopped
+from src.operations.steps.threads import finish_first
 from src.parsing import default_parsers, parse_line
 
 from pyventus.events import EventLinker, AsyncIOEventEmitter
@@ -164,10 +165,14 @@ class BedrockServer:
         elif self.status != 'stopped':
             raise InternalServerError(f'Cannot start the server. Required Status: stopped. Current status: {self.status}')
 
-    async def __launch(self):
+    async def __prepare(self):
         await self.runtime.prepare()
         await self.extensions.prepare()
         await installation.ensure_unmined()
+
+    async def __launch(self):
+        # Installs and pip runs are never cut off halfway: a cancelled start (urgent stop) waits for them
+        await finish_first(self.__prepare())
 
         prop_file = Properties()
         with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
@@ -298,8 +303,10 @@ class BedrockServer:
         Tell Discord and kick the online players before a preemption stop. Each step gets `timeout` seconds, so an
         unreachable Nexuscore cannot eat the time the stop needs. Stopping is up to the caller (Geode.preempt).
         """
+        async def relay():
+            await RelayHandler.relay_preemption(await self.api.get())  # The token fetch counts too
         try:
-            await asyncio.wait_for(RelayHandler.relay_preemption(await self.api.get()), timeout)
+            await asyncio.wait_for(relay(), timeout)
         except Exception as e:
             logger.error(f'Could not relay the preemption: {e!r}')
 

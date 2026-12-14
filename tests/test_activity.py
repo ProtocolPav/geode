@@ -45,3 +45,17 @@ def test_activity_tracker():
         assert tracker.empty_since is None
 
     run(scenario())
+
+
+def test_a_world_change_without_players_counts_as_changed():
+    from datetime import datetime, timedelta
+    from types import SimpleNamespace
+    from src.operations.activity import ActivityTracker
+
+    now = [datetime(2026, 1, 1, 12)]
+    tracker = ActivityTracker(SimpleNamespace(status='started'), clock=lambda: now[0])
+    snapshot_time = now[0] + timedelta(minutes=1)
+    now[0] += timedelta(minutes=5)
+    assert not tracker.changed_since(snapshot_time)
+    tracker.world_changed()
+    assert tracker.changed_since(snapshot_time)

@@ -1,32 +1,28 @@
 import asyncio
 from collections import deque
 from datetime import datetime
-from dataclasses import asdict
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING
 
 from sanic.log import logger
 
-from src.handlers import backup as backup_steps
 from src.handlers.relay import RelayHandler
-from src.handlers.restoration import RestorationHandler
-from src.operations import world
 from src.operations.activity import ActivityTracker
-from src.operations.models import Lane, Operation, OperationFailed, OperationKind, OperationRefused
-from src.operations.snapshots import Snapshot, SnapshotStore
+from src.operations.context import Ctx, Limits
+from src.operations.kinds import RUN, backup
+from src.operations.models import Lanes, Operation, OperationKind, OperationRefused
+from src.operations.snapshots import SnapshotStore
+from src.operations.steps import Steps
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
     from src.updates import UpdateManager
 
-UPLOAD_TIMEOUT = 60 * 60  # seconds a backup's zip and upload may take
-RENDER_TIMEOUT = 3 * 60 * 60  # seconds a map render may take
-STOP_TIMEOUT = 2 * 60  # seconds for the server to stop
-URGENT_STOP_TIMEOUT = 30  # seconds an urgent stop waits for the server to exit before killing it
 # Operations an urgent stop must not cut off: they are part-way through changing the server's files
 NOT_INTERRUPTIBLE = ('update', 'restore')
-START_TIMEOUT = 15 * 60  # seconds for the server to report started (Endstone may download BDS first)
+# Operations an urgent stop cancels while they are queued: they would start the server again
+STARTS_SERVER = ('start', 'restart', 'update', 'restore')
+LIFECYCLE = ('start', 'stop', 'restart')  # The last of these requests wins
 HISTORY = 100  # finished operations kept for GET /operations
-CANCEL_GRACE = 5  # seconds cancelled operations get to clean up (send save resume) on preemption
 
 
 class OperationRunner:
@@ -45,53 +41,50 @@ class OperationRunner:
     operation of the same kind instead of adding another; backups are never dropped.
     """
 
-    def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', snapshots: SnapshotStore | None = None,
-                 activity: ActivityTracker | None = None):
+    def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', activity: ActivityTracker,
+                 snapshots: SnapshotStore | None = None, limits: Limits = Limits(), steps: Steps | None = None):
         self.server = server
         self.updates = updates
         self.snapshots = snapshots or SnapshotStore()
-        self.activity = activity or ActivityTracker(server)
-        self.world = Lane('world')
-        self.upload = Lane('upload')
-        self.render = Lane('render')
+        self.activity = activity  # Owned by Geode; map renders and GET /operations read it
+        self.lanes = Lanes()
         self.active: list[Operation] = []
         self.history: deque[Operation] = deque(maxlen=HISTORY)
-        self.last_backup: str | None = None
-
-        # The steps, replaceable in tests
-        self.copy_live_world: Callable[..., Awaitable[tuple]] = world.copy_live_world
-        self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = backup_steps.upload_snapshot
-        self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = backup_steps.render_snapshot
-        self.restore_files: Callable[[str], Awaitable[None]] = lambda path: RestorationHandler(path).restore_backup()
-        self.copy_timeout = world.COPY_TIMEOUT
-        self.upload_timeout = UPLOAD_TIMEOUT
-        self.render_timeout = RENDER_TIMEOUT
-        self.stop_timeout = STOP_TIMEOUT
-        self.urgent_stop_timeout = URGENT_STOP_TIMEOUT
-        self.start_timeout = START_TIMEOUT
+        self.limits = limits
+        self.steps = steps or Steps()
 
     @property
     def server_path(self):
         return self.server.runtime.server_dir
+
+    def ctx(self) -> Ctx:
+        return Ctx(self.server, self.snapshots, self.activity, self.updates, self.steps, self.lanes, self.limits,
+                   self.submit)
 
     # Queue
 
     def submit(self, kind: OperationKind, trigger: str, **params) -> Operation:
         """
         Queue an operation and return it. If one of the same kind (and the same backup, for a restore) is already
-        queued, the request joins it and gets its id; an update also joins one that is running.
+        queued, the request joins it and gets its id; an update also joins one that is running. A start, stop or
+        restart joins only if no other of them is queued after it, so the last request wins: stop, start, stop ends
+        stopped.
 
         An urgent stop (urgent=True) goes before everything queued and cancels the operation holding the world lane,
-        so it waits seconds at most. It is refused while an update or restore is changing the server's files.
+        so it waits seconds at most, and every start, restart, update and restore still queued, which would start the
+        server again. It is refused while an update or restore is changing the server's files.
         """
-        holder = self.world.holder
+        self._refuse_pointless(kind)
+        holder = self.lanes.world.holder
         if kind == 'stop' and params.get('urgent') and holder and holder.kind in NOT_INTERRUPTIBLE:
             raise OperationRefused(f'A {holder.kind} ({holder.id}) is changing the server files and cannot be cut off. '
                                    f'Wait for it, or kill the server.')
 
-        for op in self.active:
+        for i, op in enumerate(self.active):
             if op.kind != kind or op.params != params:
                 continue
+            if kind in LIFECYCLE and any(later.kind in LIFECYCLE and later.kind != kind for later in self.active[i + 1:]):
+                continue  # Joining would undo the request queued after it
             if op.state == 'queued' or (kind == 'update' and op.state == 'running'):
                 op.triggers.append(trigger)
                 return op
@@ -99,12 +92,31 @@ class OperationRunner:
         op = Operation(kind, params=params, triggers=[trigger])
         self.active.append(op)
         op.task = asyncio.create_task(self._run(op), name=f'Operation {kind} {op.id}')
+        op.task.add_done_callback(lambda _: self._never_ran(op))
         logger.info(f'Queued {kind} {op.id} ({trigger})')
 
-        if op.priority < 0 and holder and holder.task and not holder.task.done():
-            logger.warning(f'Urgent stop: cancelling {holder.kind} {holder.id}')
-            holder.task.cancel()
+        if op.priority < 0:
+            if holder and holder.task and not holder.task.done():
+                logger.warning(f'Urgent stop: cancelling {holder.kind} {holder.id}')
+                holder.task.cancel()
+            undone = [queued for queued in self.active
+                      if queued.kind in STARTS_SERVER and queued.state == 'queued' and queued.task]
+            for queued in undone:
+                logger.warning(f'Urgent stop: cancelling the queued {queued.kind} {queued.id}')
+                queued.task.cancel()
+            op.result = {'cancelled': [o.id for o in ([holder] if holder else []) + undone]}
         return op
+
+    def _refuse_pointless(self, kind: OperationKind):
+        """
+        Stopping a stopped server or starting a running one is refused at once, rather than queued to fail and alert
+        Discord. Unless an operation in the queue will change that first.
+        """
+        pending = {op.kind for op in self.active}
+        if kind == 'stop' and not self.server.running and not pending & set(STARTS_SERVER):
+            raise OperationRefused('The server is not running')
+        if kind == 'start' and self.server.running and not pending & {'stop', 'restart'}:
+            raise OperationRefused(f'The server is already running ({self.server.status})')
 
     def get(self, op_id: str) -> Operation | None:
         return next((op for op in [*self.active, *self.history] if op.id == op_id), None)
@@ -116,7 +128,7 @@ class OperationRunner:
     def describe(self) -> dict:
         lanes = {lane.name: {'holder': lane.holder.id if lane.holder else None,
                              'waiting': [op.id for op in lane.waiting()]}
-                 for lane in (self.world, self.upload, self.render)}
+                 for lane in self.lanes.all()}
         return {
             'active': [op.describe() for op in self.active],
             'recent': [op.describe() for op in reversed(self.history)],
@@ -126,7 +138,7 @@ class OperationRunner:
 
     async def _run(self, op: Operation):
         try:
-            result = await getattr(self, f'_{op.kind}')(op)
+            result = await RUN[op.kind](op, self.ctx())
             op.result = result or {}
             op.state = 'succeeded'
             logger.info(f'{op.kind} {op.id} succeeded')
@@ -137,7 +149,6 @@ class OperationRunner:
             op.state = 'failed'
             op.error = str(e) or e.__class__.__name__
             logger.error(f'{op.kind} {op.id} failed: {op.error}')
-            await self._alert(op)
         finally:
             op.step = None
             op.finished_at = datetime.now()
@@ -145,16 +156,39 @@ class OperationRunner:
                 self.active.remove(op)
             self.history.append(op)
             op.done.set()
+        if op.state == 'failed':
+            await self._alert(op)  # After the operation is closed: a slow Discord never holds it open
+
+    def _never_ran(self, op: Operation):
+        """
+        A task cancelled before its first step (preemption right after a submit) never runs _run, so nothing would
+        close the operation or release the snapshot it was given: do both here.
+        """
+        if op.done.is_set():
+            return
+        op.state = 'cancelled'
+        op.finished_at = datetime.now()
+        if op in self.active:
+            self.active.remove(op)
+        self.history.append(op)
+        snapshot = op.params.get('snapshot')
+        if snapshot is not None:
+            snapshot.uploading = False
+            self.snapshots.release(snapshot)  # Keeps its pending-upload marker: uploaded after the next start
+        op.done.set()
+        logger.warning(f'{op.kind} {op.id} was cancelled before it started')
 
     async def _alert(self, op: Operation):
-        try:
+        async def relay():
             await RelayHandler.relay_operation_failed(await self.server.api.get(), op.kind, op.error)
+        try:
+            await asyncio.wait_for(relay(), self.limits.alert)
         except Exception as e:
             logger.error(f'Could not send the failure alert to Discord: {e}')
 
-    async def cancel_all(self, grace: float = CANCEL_GRACE):
+    async def cancel_all(self):
         """
-        Cancel every queued and running operation, giving them `grace` seconds to clean up (a world step sends save
+        Cancel every queued and running operation, giving them limits.cancel_grace seconds to clean up (a world step sends save
         resume). For preemption: the remaining time goes to stopping the server. A backup whose upload is cancelled
         keeps its snapshot and is uploaded after the next start (retry_pending_uploads).
         """
@@ -162,201 +196,8 @@ class OperationRunner:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.wait(tasks, timeout=grace)
+            await asyncio.wait(tasks, timeout=self.limits.cancel_grace)
 
     def retry_pending_uploads(self):
-        for snapshot in self.snapshots.pending_uploads():
-            if not any(op.params.get('snapshot') is snapshot for op in self.active):
-                self.submit('backup', 'upload interrupted before', snapshot=self.snapshots.acquire(snapshot))
-
-    # World lane
-
-    async def _take_snapshot(self, op: Operation) -> Snapshot:
-        """Copy the world and the files a backup includes into a new snapshot. The caller holds the world lane."""
-        assert self.world.holder is op, 'a snapshot needs the world lane'
-        status = self.server.status
-        if status not in ('started', 'stopped') or (status == 'stopped' and self.server.running):
-            raise OperationFailed(f'Cannot copy the world while the server is {status}')
-
-        snapshot = self.snapshots.create(backup_steps.level_name(self.server_path))
-        try:
-            if status == 'started':
-                op.step = 'copying the world (save hold)'
-                await self.copy_live_world(self.server, snapshot.path)
-            else:
-                op.step = 'copying the world from disk'
-                files = await asyncio.to_thread(backup_steps.world_files_on_disk, snapshot.level_name, self.server_path)
-                await world.copy_files(files, snapshot.path, self.server_path, self.copy_timeout)
-            await asyncio.to_thread(backup_steps.copy_extras, snapshot.path, self.server_path)
-        except BaseException:
-            self.snapshots.discard(snapshot)
-            raise
-        self.snapshots.complete(snapshot)
-        return snapshot
-
-    async def backup_now(self) -> str:
-        """
-        For an operation that holds the world lane (update, restore): back up right away, skipping the queue, and
-        return the backup's path.
-        """
-        op = self.world.holder
-        assert op is not None, 'backup_now needs the world lane'
-        snapshot = await self._take_snapshot(op)
-        try:
-            async with self.upload.hold(op, 'uploading the backup'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.upload_timeout)
-            self.last_backup = path
-            return path
-        finally:
-            op.step = None
-            self.snapshots.release(snapshot)
-
-    # Operations
-
-    async def _backup(self, op: Operation) -> dict:
-        snapshot: Snapshot | None = op.params.get('snapshot')  # Retrying an interrupted upload
-        if snapshot is None:
-            async with self.world.hold(op):
-                snapshot = await self._take_snapshot(op)
-                snapshot.mark_pending_upload(True)
-
-        try:
-            async with self.upload.hold(op, 'uploading'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.upload_timeout)
-        except asyncio.CancelledError:
-            raise  # Keeps the pending-upload marker: uploaded after the next start
-        except asyncio.TimeoutError:
-            snapshot.mark_pending_upload(False)
-            raise OperationFailed(f'The upload took longer than {self.upload_timeout}s')
-        except BaseException:
-            snapshot.mark_pending_upload(False)
-            raise
-        finally:
-            self.snapshots.release(snapshot)
-
-        snapshot.mark_pending_upload(False)
-        self.snapshots.cleanup()
-        self.last_backup = path
-        return {'path': path, 'snapshot': snapshot.created_at.isoformat()}
-
-    async def _map_render(self, op: Operation) -> dict:
-        latest = self.snapshots.latest()
-        if latest and not self.activity.changed_since(latest.created_at):
-            snapshot = self.snapshots.acquire(latest)
-        else:
-            async with self.world.hold(op):
-                snapshot = await self._take_snapshot(op)
-
-        try:
-            async with self.render.hold(op, 'rendering'):
-                if self.server.status == 'started':
-                    self.server.emit('broadcast.announcement', 'A Map Update is in progress. Expect reduced server performance.')
-                try:
-                    layers = await asyncio.wait_for(self.render_snapshot(snapshot), self.render_timeout)
-                except asyncio.TimeoutError:
-                    raise OperationFailed(f'The map render took longer than {self.render_timeout}s')
-        finally:
-            self.snapshots.release(snapshot)
-
-        if layers.get('completed') and self.server.status == 'started':
-            self.server.emit('broadcast.message', 'Map Update complete!')
-        if not layers.get('completed'):
-            raise OperationFailed(f'No map layer rendered ({", ".join(layers.get("failed", []))} failed)')
-        return {**layers, 'snapshot': snapshot.created_at.isoformat()}
-
-    async def _start(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'starting the server'):
-            await self._start_server()
-        return {}
-
-    async def _stop(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'stopping the server'):
-            if op.params.get('urgent'):
-                if not self.server.running:
-                    raise OperationFailed('The server is not running')
-                return {'killed': await self.stop_server_urgently(self.urgent_stop_timeout)}
-            await self._stop_server()
-        return {}
-
-    async def _restart(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'stopping the server'):
-            await self._stop_server()
-            op.step = 'starting the server'
-            await self._start_server()
-        return {}
-
-    async def _restore(self, op: Operation) -> dict:
-        path = op.params['path']
-        async with self.world.hold(op, 'backing up the current world'):
-            before = await self.backup_now()
-            if self.server.running:
-                op.step = 'stopping the server'
-                await self._stop_server()
-            op.step = 'restoring the backup'
-            await self.restore_files(path)
-            op.step = 'starting the server'
-            await self._start_server()
-        return {'restored': path, 'backup_before_restore': before}
-
-    async def _update(self, op: Operation) -> dict:
-        async with self.world.hold(op, 'updating'):
-            result = await self.updates.apply()
-        details = asdict(result)
-        if result.outcome in ('failed', 'rolled_back'):
-            raise OperationFailed(f'Update {result.outcome}: {result.error}')
-        return details
-
-    # Server lifecycle
-
-    async def _start_server(self):
-        if self.server.running and self.server.status == 'started':
-            return
-        await self.server.start()
-        await self._wait_for(lambda: self.server.status == 'started', self.start_timeout,
-                             'The server did not start', fail_if=lambda: not self.server.running)
-
-    async def _stop_server(self):
-        await self.server.stop()
-        await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', self.stop_timeout,
-                             'The server did not stop')
-
-    async def stop_server_urgently(self, timeout: float) -> bool:
-        """
-        Stop the server now: ask it to stop, and kill it if it has not exited within `timeout` seconds. A server that
-        is still starting is killed at once (nobody has played on it yet). Returns whether it was killed. For urgent
-        stops and preemption, which do not wait in the queue.
-        """
-        if not self.server.running:
-            return False
-        if self.server.status == 'started':
-            try:
-                await self.server.stop()
-            except Exception as e:
-                logger.warning(f'Could not ask the server to stop: {e}')
-            try:
-                await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', timeout,
-                                     'The server did not stop')
-                return False
-            except OperationFailed as e:
-                logger.warning(f'{e}. Killing it')
-        elif self.server.status == 'stopping':
-            try:
-                await self._wait_for(lambda: not self.server.running, timeout, 'The server did not stop')
-                return False
-            except OperationFailed as e:
-                logger.warning(f'{e}. Killing it')
-        if not self.server.running:  # Exited just now
-            return False
-        await self.server.kill()
-        return True
-
-    @staticmethod
-    async def _wait_for(condition, timeout: float, message: str, fail_if=None):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while not condition():
-            if fail_if and fail_if():
-                raise OperationFailed(f'{message}: its process exited')
-            if loop.time() > deadline:
-                raise OperationFailed(f'{message} within {timeout:.0f}s')
-            await asyncio.sleep(0.1)
+        """At start: upload the backups an earlier run did not (cut off, or failed)."""
+        backup.retry_uploads(self.ctx(), 'not uploaded before')

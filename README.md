@@ -167,7 +167,7 @@ Standard Bedrock server files are located in `/server`:
 
 ### Common Endpoints
 
-Backups, map renders, restores, updates, starts, stops and restarts run as **operations** on one queue: the request returns `202 Accepted` with the operation, which you can follow with `GET /operations/{id}`. A request for something already queued joins it.
+Backups, map renders, restores, updates, starts, stops and restarts run as **operations** on one queue: the request returns `202 Accepted` with the operation, which you can follow with `GET /operations/{id}`. A request for something already queued joins it. A restore or update takes its "before" backup and uploads it as a separate backup operation, without waiting for it: its result gives that operation's id (`backup_before_restore`, `backup_upload`).
 
 ```http
 GET  /info              # Server status, version, uptime

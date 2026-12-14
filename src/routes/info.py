@@ -10,6 +10,11 @@ from src.models.info import Info, Status, Task, TasksList, Uptime, Version
 
 information_blueprint = Blueprint('information', '/info')
 
+
+def running(geode: Geode) -> list[str]:
+    return [op.kind for op in geode.operations.active if op.state == 'running']
+
+
 @information_blueprint.get('/')
 @openapi.definition(response=[
     Response(Info.doc_schema(), status=200)
@@ -19,6 +24,7 @@ async def info(request, geode: Geode):
     task_list = TasksList(root=root)
 
     response = Info(status=geode.server.status,
+                    running=running(geode),
                     tasks=task_list,
                     server_start=geode.server.start_time,
                     geode_start=geode.start_time,
@@ -41,7 +47,7 @@ async def tasks(request, geode: Geode):
     Response(Status.doc_schema(), status=200)
 ])
 async def status(request, geode: Geode):
-    response = Status(status=geode.server.status)
+    response = Status(status=geode.server.status, running=running(geode))
     return sanic.json(response.model_dump(), default=str)
 
 @information_blueprint.get('/uptime')

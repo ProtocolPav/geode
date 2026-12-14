@@ -7,7 +7,8 @@ from src.utils.base import BaseList, BaseModel
 
 @openapi.component()
 class Status(BaseModel):
-    status: str
+    status: str  # The server: stopped | starting | started | stopping
+    running: list[str] = []  # Kinds of the operations running now (backup, map_render, ...); see GET /operations
 
 @openapi.component()
 class Task(BaseModel):

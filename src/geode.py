@@ -3,7 +3,9 @@ from datetime import datetime, timedelta
 
 from src.handlers.loop import LoopHandler
 from src.models.messages import DiscordMessage, Message
+from src.operations.activity import ActivityTracker
 from src.operations.runner import OperationRunner
+from src.operations.steps import server_life
 from src.server import BedrockServer
 from src.updates import UpdateManager
 from src.handlers.config import ConfigHandler
@@ -12,7 +14,6 @@ from sanic.log import logger, Colors
 
 EMPTY_CHECK_INTERVAL = 300  # seconds between checks for an empty server
 EMPTY_UPDATE_AFTER = timedelta(minutes=20)  # how long the server must be empty before updating
-PREEMPT_STOP_TIMEOUT = 15  # seconds the server gets to exit on preemption before it is killed
 
 
 class Geode:
@@ -20,7 +21,8 @@ class Geode:
     looper: LoopHandler = LoopHandler()
     server: BedrockServer
 
-    def __init__(self, server: BedrockServer | None = None, operations: OperationRunner | None = None):
+    def __init__(self, server: BedrockServer | None = None, operations: OperationRunner | None = None,
+                 activity: ActivityTracker | None = None):
         self.version = 'v1.0'
         self.start_time = datetime.now()
 
@@ -29,8 +31,9 @@ class Geode:
         logger.info(f'Running Geode {Colors.PURPLE}{self.version}{Colors.END}')
         self.server = server or BedrockServer()
         self.updates = UpdateManager(self)
-        self.operations = operations or OperationRunner(self.server, self.updates)
-        self.operations.activity.start()
+        self.activity = activity or ActivityTracker(self.server)  # Who is online, from Nexuscore
+        self.activity.start()
+        self.operations = operations or OperationRunner(self.server, self.updates, activity=self.activity)
 
         if self.config.get('updates', {}).get('auto_update_if_empty', False):
             self.looper.add_loop(Geode.update_if_empty_loop, 'Update If Empty Loop', EMPTY_CHECK_INTERVAL, 120)
@@ -69,19 +72,19 @@ class Geode:
         """
         The VM is about to go away (about 30 seconds). Cancel queued and running operations (at most 5s; a save hold
         is resumed), tell Discord and kick players (at most 5s each), then stop the server, killing it if it has not
-        exited within 15s. Returns with the server stopped, whatever state it was in. Interrupted uploads are retried
+        exited within 15s (operations.limits). Returns with the server stopped, whatever state it was in. Interrupted uploads are retried
         after the next start.
         """
         await self.operations.cancel_all()
         await self.server.announce_preemption()
-        if await self.operations.stop_server_urgently(PREEMPT_STOP_TIMEOUT):
+        if await server_life.stop_urgently(self.server, self.operations.limits.preempt_stop):
             logger.warning('The server did not stop in time for the preemption and was killed')
 
     async def update_if_empty_loop(self):
         """
         Applies an available update once nobody has been online for EMPTY_UPDATE_AFTER, as the activity tracker sees.
         """
-        empty_since = self.operations.activity.empty_since
+        empty_since = self.activity.empty_since
         if self.server.status != 'started' or empty_since is None:
             return
         if datetime.now() - empty_since < EMPTY_UPDATE_AFTER or self.operations.find('update'):

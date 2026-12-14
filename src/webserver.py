@@ -1,4 +1,3 @@
-import asyncio
 import os
 import re
 
@@ -100,9 +99,7 @@ async def init_handler(application: Sanic):
 @app.before_server_stop
 async def stop_handler(application: Sanic):
     application.ctx.preemption = True
-    await handler.preempt()
-    while handler.server.status != 'stopped':
-        await asyncio.sleep(1)
+    await handler.preempt()  # Returns with the server stopped (killed if it would not stop in time)
 
 app.blueprint(blueprint_group)
 

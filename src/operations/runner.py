@@ -26,7 +26,7 @@ URGENT_STOP_TIMEOUT = 30  # seconds an urgent stop waits for the server to exit 
 NOT_INTERRUPTIBLE = ('update', 'restore')
 START_TIMEOUT = 15 * 60  # seconds for the server to report started (Endstone may download BDS first)
 HISTORY = 100  # finished operations kept for GET /operations
-CANCEL_GRACE = 10  # seconds cancelled operations get to clean up (send save resume) on preemption
+CANCEL_GRACE = 5  # seconds cancelled operations get to clean up (send save resume) on preemption
 
 
 class OperationRunner:

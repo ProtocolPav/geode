@@ -134,3 +134,21 @@ def test_can_start_again_after_crash(tmp_path, relay):
         await server.kill()
 
     asyncio.run(scenario())
+
+
+def test_preemption_announcement_cannot_hang_on_nexuscore(tmp_path, relay):
+    async def scenario():
+        server = make_server(tmp_path)
+        await server.start()
+        await wait_for(lambda: server.status == 'started')
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(60)
+        relay.relay_preemption = hang
+        server.online_players = hang
+
+        await asyncio.wait_for(server.announce_preemption(timeout=0.2), 2)
+        assert server.status == 'started'  # stopping is Geode.preempt's job
+        await server.kill()
+
+    asyncio.run(scenario())

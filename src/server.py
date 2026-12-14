@@ -293,17 +293,23 @@ class BedrockServer:
 
         await RelayHandler.relay_crash(await self.api.get())
 
-    @events.on('preemption')
-    async def on_preemption(self):
-        await RelayHandler.relay_preemption(await self.api.get())
-
+    async def announce_preemption(self, timeout: float = 5):
+        """
+        Tell Discord and kick the online players before a preemption stop. Each step gets `timeout` seconds, so an
+        unreachable Nexuscore cannot eat the time the stop needs. Stopping is up to the caller (Geode.preempt).
+        """
         try:
-            for player in await self.online_players():
+            await asyncio.wait_for(RelayHandler.relay_preemption(await self.api.get()), timeout)
+        except Exception as e:
+            logger.error(f'Could not relay the preemption: {e!r}')
+
+        if not self.running:
+            return
+        try:
+            for player in await asyncio.wait_for(self.online_players(), timeout):
                 await self.send_command(f'kick "{player.whitelist}" by §l§uGeode§r due to server preemption')
         except Exception as e:
-            logger.error(f'Could not kick online players before preemption: {e}')
-
-        await self.stop()
+            logger.error(f'Could not kick online players before preemption: {e!r}')
 
     @events.on('broadcast.message')
     async def on_broadcast_message(self, content: str):

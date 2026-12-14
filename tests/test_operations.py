@@ -538,3 +538,13 @@ def test_stop_route_takes_urgent_and_answers_409_when_refused():
         run(stop(SimpleNamespace(args={'urgent': 'true'}), geode))
     assert error.value.status_code == 409
     assert calls == [{}, {'urgent': True}]
+
+
+def test_stop_server_urgently_stops_a_real_server_cleanly(live):
+    async def scenario():
+        runner, server = await live.make()
+        assert await runner.stop_server_urgently(5) is False
+        assert server.status == 'stopped' and not server.running
+        assert commands(live.dir) == ['stop']
+
+    run(scenario())

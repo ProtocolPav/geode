@@ -118,3 +118,17 @@ def test_scheduled_backups_and_renders_only_while_started(geode):
     run(geode.backup_loop())
     run(geode.map_render_loop())
     assert geode.operations.submitted == []
+
+
+def test_preemption_cancels_announces_then_stops(geode):
+    order = []
+    geode.operations.cancel_all = mock.AsyncMock(side_effect=lambda: order.append('cancel'))
+    geode.server.announce_preemption = mock.AsyncMock(side_effect=lambda: order.append('announce'))
+
+    async def stop(timeout):
+        order.append(f'stop {timeout}s')
+        return True  # had to kill
+    geode.operations.stop_server_urgently = stop
+
+    run(geode.preempt())
+    assert order == ['cancel', 'announce', 'stop 15s']

@@ -154,3 +154,28 @@ def test_preemption_announcement_cannot_hang_on_nexuscore(tmp_path, relay):
         await server.kill()
 
     asyncio.run(scenario())
+
+
+def test_a_cancelled_start_finishes_the_install_first(tmp_path, relay):
+    async def scenario():
+        server = make_server(tmp_path)
+        installing = asyncio.Event()
+        installed = []
+
+        async def prepare():
+            installing.set()
+            await asyncio.sleep(0.2)  # e.g. uv pip install
+            installed.append(True)
+        server.runtime.prepare = prepare
+
+        start = asyncio.create_task(server.start())
+        await installing.wait()
+        start.cancel()
+        try:
+            await start
+        except asyncio.CancelledError:
+            pass
+        assert installed == [True]  # not cut off halfway
+        assert server.status == 'stopped' and not server.running
+
+    asyncio.run(scenario())

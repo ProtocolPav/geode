@@ -51,6 +51,20 @@ async def run_to_end(fn: Callable[..., T], *args) -> T:
         raise
 
 
+async def finish_first(awaitable):
+    """
+    Await something that must not stop halfway (installing the server or its plugins). A cancellation waits for it
+    to finish, then goes on.
+    """
+    task = asyncio.ensure_future(awaitable)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        logger.warning('Cancelled: finishing the install in progress first')
+        await asyncio.wait({task})
+        raise
+
+
 def check(stop: threading.Event | None, what: str):
     if stop is not None and stop.is_set():
         raise Stopped(f'Stopped while {what}')

@@ -478,10 +478,10 @@ def test_urgent_stop_cancels_the_world_step_and_goes_first(stub):
 
         stop = runner.submit('stop', 'API', urgent=True)
         assert (await asyncio.wait_for(stop.wait(), 2)).state == 'succeeded', stop.error
-        assert stop.result == {'killed': False}
+        assert stop.result == {'killed': False, 'cancelled': [backup.id, restart.id]}
         assert (await backup.wait()).state == 'cancelled'
-        assert server.log[:2] == ['copy', 'stop']  # before the restart
-        await restart.wait()
+        assert (await restart.wait()).state == 'cancelled'  # it would have started the server again
+        assert server.log == ['copy', 'stop'] and not server.running
 
     run(scenario())
 
@@ -497,7 +497,7 @@ def test_urgent_stop_kills_a_server_that_does_not_exit(stub):
 
         op = await runner.submit('stop', 'API', urgent=True).wait()
         assert op.state == 'succeeded', op.error
-        assert op.result == {'killed': True}
+        assert op.result == {'killed': True, 'cancelled': []}
         assert server.log == ['stop', 'kill'] and not server.running
 
     run(scenario())
@@ -508,7 +508,7 @@ def test_urgent_stop_kills_a_server_that_is_still_starting(stub):
         runner, server = stub()
         server.status = 'starting'
         op = await runner.submit('stop', 'API', urgent=True).wait()
-        assert op.result == {'killed': True}
+        assert op.result == {'killed': True, 'cancelled': []}
         assert server.log == ['kill']
 
     run(scenario())
@@ -759,5 +759,25 @@ def test_a_slow_failure_alert_does_not_hold_the_operation_open(stub, alerts):
         await asyncio.wait_for(op.wait(), 1)
         assert op.state == 'failed' and op not in runner.active
         await asyncio.wait_for(op.task, 1)  # and the alert gives up after limits.alert
+
+    run(scenario())
+
+
+def test_the_last_lifecycle_request_wins(stub):
+    async def scenario():
+        runner, server = stub()
+        blocking_copy(runner, server)
+        backup = runner.submit('backup', 'schedule')  # holds the world lane, so the next ones queue
+        await wait_for(lambda: 'copy' in server.log)
+        stop = runner.submit('stop', 'API')
+        start = runner.submit('start', 'API')
+        again = runner.submit('stop', 'API')
+        assert again is not stop  # joining the first stop would leave the server started
+        assert runner.submit('stop', 'API') is again  # nothing queued after it: joins
+
+        backup.task.cancel()
+        for op in (stop, start, again):
+            await op.wait()
+        assert not server.running
 
     run(scenario())

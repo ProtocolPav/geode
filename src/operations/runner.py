@@ -19,6 +19,9 @@ if TYPE_CHECKING:
 
 # Operations an urgent stop must not cut off: they are part-way through changing the server's files
 NOT_INTERRUPTIBLE = ('update', 'restore')
+# Operations an urgent stop cancels while they are queued: they would start the server again
+STARTS_SERVER = ('start', 'restart', 'update', 'restore')
+LIFECYCLE = ('start', 'stop', 'restart')  # The last of these requests wins
 HISTORY = 100  # finished operations kept for GET /operations
 
 
@@ -64,19 +67,24 @@ class OperationRunner:
     def submit(self, kind: OperationKind, trigger: str, **params) -> Operation:
         """
         Queue an operation and return it. If one of the same kind (and the same backup, for a restore) is already
-        queued, the request joins it and gets its id; an update also joins one that is running.
+        queued, the request joins it and gets its id; an update also joins one that is running. A start, stop or
+        restart joins only if no other of them is queued after it, so the last request wins: stop, start, stop ends
+        stopped.
 
         An urgent stop (urgent=True) goes before everything queued and cancels the operation holding the world lane,
-        so it waits seconds at most. It is refused while an update or restore is changing the server's files.
+        so it waits seconds at most, and every start, restart, update and restore still queued, which would start the
+        server again. It is refused while an update or restore is changing the server's files.
         """
         holder = self.lanes.world.holder
         if kind == 'stop' and params.get('urgent') and holder and holder.kind in NOT_INTERRUPTIBLE:
             raise OperationRefused(f'A {holder.kind} ({holder.id}) is changing the server files and cannot be cut off. '
                                    f'Wait for it, or kill the server.')
 
-        for op in self.active:
+        for i, op in enumerate(self.active):
             if op.kind != kind or op.params != params:
                 continue
+            if kind in LIFECYCLE and any(later.kind in LIFECYCLE and later.kind != kind for later in self.active[i + 1:]):
+                continue  # Joining would undo the request queued after it
             if op.state == 'queued' or (kind == 'update' and op.state == 'running'):
                 op.triggers.append(trigger)
                 return op
@@ -87,9 +95,16 @@ class OperationRunner:
         op.task.add_done_callback(lambda _: self._never_ran(op))
         logger.info(f'Queued {kind} {op.id} ({trigger})')
 
-        if op.priority < 0 and holder and holder.task and not holder.task.done():
-            logger.warning(f'Urgent stop: cancelling {holder.kind} {holder.id}')
-            holder.task.cancel()
+        if op.priority < 0:
+            if holder and holder.task and not holder.task.done():
+                logger.warning(f'Urgent stop: cancelling {holder.kind} {holder.id}')
+                holder.task.cancel()
+            undone = [queued for queued in self.active
+                      if queued.kind in STARTS_SERVER and queued.state == 'queued' and queued.task]
+            for queued in undone:
+                logger.warning(f'Urgent stop: cancelling the queued {queued.kind} {queued.id}')
+                queued.task.cancel()
+            op.result = {'cancelled': [o.id for o in ([holder] if holder else []) + undone]}
         return op
 
     def get(self, op_id: str) -> Operation | None:

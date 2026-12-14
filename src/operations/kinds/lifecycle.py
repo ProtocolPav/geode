@@ -4,8 +4,9 @@ the server changes state.
 
     start    start the server, wait for "started" (limits.start)
     stop     send stop, wait for the process to exit (limits.stop)
-    urgent stop (params urgent=True): queued first, and the runner cancels whatever holds the world lane. Ask the
-             server to stop, kill it after limits.urgent_stop. Result: {'killed': bool}
+    urgent stop (params urgent=True): queued first; the runner cancels whatever holds the world lane and any
+             start, restart, update or restore still queued. Ask the server to stop, kill it after
+             limits.urgent_stop. Result: {'killed': bool, 'cancelled': [operation ids]}
     restart  stop, then start
 """
 from src.operations.context import Ctx
@@ -24,7 +25,7 @@ async def stop(op: Operation, ctx: Ctx) -> dict:
         if op.params.get('urgent'):
             if not ctx.server.running:
                 raise OperationFailed('The server is not running')
-            return {'killed': await server_life.stop_urgently(ctx.server, ctx.limits.urgent_stop)}
+            return {**op.result, 'killed': await server_life.stop_urgently(ctx.server, ctx.limits.urgent_stop)}
         await server_life.stop(ctx.server, ctx.limits.stop)
     return {}
 

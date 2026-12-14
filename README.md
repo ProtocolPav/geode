@@ -174,7 +174,8 @@ GET  /info              # Server status, version, uptime
 GET  /operations        # Queued, running and recent operations, and who is online
 GET  /operations/{id}   # One operation: state, step, result or error
 POST /controls/start    # Start the server
-POST /controls/stop     # Stop the server
+POST /controls/stop     # Stop the server (after the backup or render copying the world, if any)
+POST /controls/stop?urgent=true  # Stop now: cancel that copy, kill the server if it has not exited in 30s
 POST /controls/restart  # Restart the server
 POST /backups           # Back up the world
 POST /backups/restore   # Back up, then restore a backup

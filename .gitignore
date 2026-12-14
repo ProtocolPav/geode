@@ -9,3 +9,6 @@
 /bdsconfig.json
 /unmined
 *.log*
+
+__pycache__/
+!tests/fixtures/*.log

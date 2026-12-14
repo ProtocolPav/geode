@@ -26,6 +26,7 @@ async def list_backups(request, geode: Geode):
     summary="Initiate a backup"
 )
 async def initiate_backup(request, geode: Geode):
+    geode.ensure_not_updating()
     await geode.initiate_save('backup')
 
     return sanic.empty(status=201)
@@ -38,6 +39,7 @@ async def initiate_backup(request, geode: Geode):
 )
 @validate(json=RestoreBackup)
 async def restore_backup(request, geode: Geode, body: RestoreBackup):
+    geode.ensure_not_updating()
     await geode.restore_backup(body.full_path)
 
     return sanic.empty(status=201)

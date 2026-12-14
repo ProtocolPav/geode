@@ -1,7 +1,9 @@
 import asyncio.subprocess
 import asyncio
+import os
 import platform
-import re
+import signal
+import time
 from datetime import datetime
 
 import demoji
@@ -9,67 +11,52 @@ import httpx
 from jproperties import Properties
 from sanic import InternalServerError
 from src.api_client import ManagedAPIClient
-from typing_extensions import Literal, Optional
+from typing_extensions import Literal
 
 from src import installation
-from pathlib import Path
+from src.extensions import ExtensionManager
+from src.models.settings import server_settings
+from src.runtimes import ServerRuntime, get_runtime
 
 from sanic.log import logger, Colors
 
 from src.handlers.backup import BackupHandler
 from src.handlers.relay import RelayHandler
 from src.handlers.config import ConfigHandler
-from src.models import EventParser
+from src.parsing import default_parsers, parse_line
 
 from pyventus.events import EventLinker, AsyncIOEventEmitter
 
 from nexuscore.api.guilds import get_online_members_v1_guilds_me_online_get, create_connection_v1_guilds_me_connection_post
-from nexuscore.api.users import lookup_user_v1_guilds_me_users_lookup_get, partial_update_user_v1_guilds_me_users_thorny_id_patch
-from nexuscore.models import ConnectionIn, ConnectionInType, UserUpdate
+from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
+    _stopping: bool = False
+    last_backup: str | None = None  # Path of the last successful backup, as RestorationHandler takes it
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()
     api: ManagedAPIClient = ManagedAPIClient()
     events: EventLinker = EventLinker
     status: Literal['stopped', 'started', 'backup', 'map_update'] = 'stopped'
-    executable: str
+    runtime: ServerRuntime
     properties: dict[str, str]
-    start_time: datetime
-    version: str
-    online: list[str] = []
+    start_time: datetime | None = None
+    started_at: float | None = None  # time.monotonic() when the server last reported started
+    STARTUP_LOG_AFTER_START = 60  # Seconds of output kept after "started": plugins are enabled just after it
+    STARTUP_LOG_MAX = 20000
 
-    def __init__(self):
-        if platform.system().lower() == 'linux' and platform.machine().lower() == 'x86_64':
-            self.executable = './bedrock_server'
-        else:
+    def __init__(self, runtime: ServerRuntime | None = None, extensions: ExtensionManager | None = None):
+        if platform.system().lower() != 'linux' or platform.machine().lower() != 'x86_64':
             raise OSError('Geode only supports x86_64 Debian-based Linux distributions, we advise you to run Geode via Docker.')
 
+        self.runtime = runtime or get_runtime(self.config)
+        self.extensions = extensions or ExtensionManager(server_settings(self.config).extensions, self.runtime)
         self.__process = None
+        self.startup_log: list[str] = []
 
-        self.parsers = [
-            # Player Events
-            EventParser('player.connect', re.compile(r'Player connected: (.*), xuid: ([0-9]+)', re.IGNORECASE)),
-            EventParser('player.spawn', re.compile(r'Player Spawned: (.*?)\s+xuid: (\d+)(?:, pfid: ([a-z0-9]+))?', re.IGNORECASE)),
-            EventParser('player.disconnect', re.compile(r'Player disconnected: (.*), xuid: ([0-9]+)(?:, pfid: ([a-z0-9]+))?', re.IGNORECASE)),
-
-            # Server Events
-            EventParser('server.start', re.compile(r'^Server started', re.IGNORECASE)),
-            EventParser('server.stop', re.compile(r'^Quit correctly', re.IGNORECASE)),
-            EventParser('server.stop', re.compile(r'^Exiting program', re.IGNORECASE)),
-            EventParser('server.crash', re.compile(r'^Killed', re.IGNORECASE)),
-            EventParser('server.crash', re.compile(r'^Crash', re.IGNORECASE)),
-            EventParser('server.version', re.compile(r'^Version:?\s*(\d+\.\d+\.\d+\.\d+)$', re.IGNORECASE)),
-
-            # Backup Events
-            EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE)),
-            EventParser('backup.hold.error', re.compile(r'The command is already running', re.IGNORECASE)),
-            EventParser('backup.query', re.compile(r'(?:^|,\s*)([^:]+):(\d+)(?=\s*(?:,|$))', re.IGNORECASE), 'findall', 'ignore'),
-            EventParser('backup.error', re.compile(r'A previous save has not been completed', re.IGNORECASE)),
-            EventParser('backup.resume', re.compile(r'Changes to the world are resumed', re.IGNORECASE)),
-        ]
+        self.parsers = default_parsers()
 
     async def send_command(self, command: str, sleep: int = 0):
         """
@@ -88,56 +75,87 @@ class BedrockServer:
         Processes the Minecraft BDS output and fires any events
         """
         while True:
-            line = (await self.__process.stdout.readline()).decode().rstrip()
-            line = '] '.join(line.split('] ')[1:]) if line.split('] ')[1:] else line
+            raw = await self.__process.stdout.readline()
+            if not raw:  # EOF: the process has exited, __watch_exit handles it
+                break
 
-            parsed_line = False
-            propagate_line = True
+            line = self.runtime.message(raw.decode(errors='replace').rstrip())
 
-            # This is a bit slow, should try reduce from O(n) to O(1)
-            for event in self.parsers:
-                if event.check_type == 'findall':
-                    matches = event.regex.findall(line)
-                    if matches:
-                        parsed_line = True
-                        propagate_line = event.print_type == 'full'
-                        self.emit(event.name, line, *matches)
-                        break
+            self.__record_startup(line)
 
-                elif match := event.regex.search(line):
-                    parsed_line = True
-                    propagate_line = event.print_type == 'full'
-                    self.emit(event.name, line, *match.groups())
-                    break
+            parsed = parse_line(self.parsers, line, self.status)
+            if parsed and parsed.name == 'server.start':
+                self.started_at = time.monotonic()
+            if parsed:
+                self.emit(parsed.name, line, *parsed.args)
 
-            if not parsed_line and line: # Check that a line exists so it wont print empty lines
+            if not parsed and line: # Check that a line exists so it wont print empty lines
                 logger.info(line)
-            elif parsed_line and propagate_line:
+            elif parsed and parsed.propagate:
                 logger.info(f'{Colors.YELLOW}{line}{Colors.END}')
 
+    def __record_startup(self, line: str):
+        """Keep the output from the process start until shortly after "started", for the extension load check."""
+        if len(self.startup_log) >= self.STARTUP_LOG_MAX:
+            return
+        if self.started_at is None or time.monotonic() - self.started_at < self.STARTUP_LOG_AFTER_START:
+            self.startup_log.append(line)
+
+    def startup_log_complete(self) -> bool:
+        return self.started_at is not None and time.monotonic() - self.started_at >= self.STARTUP_LOG_AFTER_START
+
+    async def __watch_exit(self):
+        """
+        Waits for the server process to exit. A non-zero exit that Geode did not ask for is a crash.
+        Exit codes work the same for every runtime, unlike crash messages in the log.
+        """
+        exit_code = await self.__process.wait()
+
+        if exit_code != 0 and not self._stopping:
+            logger.error(f'Server process exited unexpectedly with code {exit_code}')
+            self.emit('server.crash', exit_code)
+        else:
+            logger.info(f'Server process exited with code {exit_code}')
+            self.emit('server.stop', exit_code)
+
     async def start(self):
+        """
+        Start the server. The runtime installs it if missing and applies the pins first; it never upgrades
+        on its own (see UpdateManager).
+        """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
-            await installation.check_for_updates()
+            await self.runtime.prepare()
+            await self.extensions.prepare()
+            await installation.ensure_unmined()
 
             prop_file = Properties()
-            prop_file.load(open('../server/server.properties', 'rb'))
+            with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
+                prop_file.load(file)
             self.properties = prop_file.properties
             for prop, val in self.properties.items():
                 logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
 
+            self._stopping = False
+            self.startup_log = []
+            self.started_at = None
+            # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
+            # stderr goes into stdout so an unread pipe can never fill up and block the server.
             self.__process = await asyncio.subprocess.create_subprocess_exec(
-                program=self.executable,
+                *self.runtime.command(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
                 limit= 1024 * 512,
-                cwd='../server/')
-            logger.debug(f'Created Bedrock Server process with PID{self.__process.pid}')
+                cwd=self.runtime.server_dir,
+                env=self.runtime.env(),
+                start_new_session=True)
+            logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
 
             self.start_time = datetime.now()
 
             self.__tasks = [
-                asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output")
+                asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output"),
+                asyncio.create_task(self.__watch_exit(), name=f"Bedrock Server Exit Watcher"),
             ]
         elif self.__process and self.__process.returncode is None:
             raise InternalServerError('Cannot start the server because it is already running')
@@ -146,6 +164,7 @@ class BedrockServer:
 
     async def stop(self):
         if self.__process and self.__process.returncode is None and self.status == 'started':
+            self._stopping = True
             await self.send_command('save resume')
             await self.send_command('stop')
         elif not self.__process or self.__process.returncode is not None:
@@ -154,19 +173,38 @@ class BedrockServer:
             raise InternalServerError(f'Cannot stop the server. Required Status: started. Current status: {self.status}')
 
     async def kill(self):
-        for task in self.__tasks:
-            task.cancel()
+        if not self.running:
+            raise InternalServerError('Cannot kill the server because it is not running')
 
-        self.__process.terminate()
+        self._stopping = True
+        try:
+            os.killpg(self.__process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
         await self.__process.wait()
-
         self.status = 'stopped'
+
+    @property
+    def version(self) -> str:
+        return self.runtime.version() or 'unknown'
+
+    @property
+    def running(self) -> bool:
+        return self.__process is not None and self.__process.returncode is None
+
+    async def online_players(self) -> list[OnlineMember]:
+        """
+        The players Nexuscore considers online. Amethyst reports joins and leaves to Nexuscore,
+        so this is the source of truth for who is on the server.
+        """
+        return await get_online_members_v1_guilds_me_online_get.asyncio(client=await self.api.get()) or []
 
     async def disconnect_all(self):
         sent_successfully = False
         while not sent_successfully:
             try:
-                online = await get_online_members_v1_guilds_me_online_get.asyncio(client=await self.api.get())
+                online = await self.online_players()
 
                 logger.info(f"Disconnecting all Online Players: {len(online)}")
                 for user in online:
@@ -191,99 +229,32 @@ class BedrockServer:
         :param line: The console log line where the event occurs
         """
         self.status = 'started'
-        self.online = []
 
-        await RelayHandler.relay_start(await self.api.get())
+        await RelayHandler.relay_start(await self.api.get(), self.version)
         await self.disconnect_all()
 
     @events.on('server.stop')
-    async def on_server_stop(self, line: str):
+    async def on_server_stop(self, exit_code: int):
         """
-        When the server has stopped.
+        When the server process has exited.
 
-        :param line: The console log line where the event occurs
+        :param exit_code: The exit code of the server process
         """
         self.status = 'stopped'
 
-        for task in self.__tasks:
-            task.cancel()
-
-        self.__process.terminate()
-
         await RelayHandler.relay_stop(await self.api.get())
-        self.online = []
         await self.disconnect_all()
-        # Clean up pending tasks, like the server output, etc.
-        # Log to all the correct locations
 
     @events.on('server.crash')
-    async def on_server_crash(self, line: str):
+    async def on_server_crash(self, exit_code: int):
         """
-        When the server has stopped.
+        When the server process exited with a non-zero code that Geode did not ask for.
 
-        :param line: The console log line where the event occurs
+        :param exit_code: The exit code of the server process
         """
-        await self.on_server_stop(line)
+        await self.on_server_stop(exit_code)
 
         await RelayHandler.relay_crash(await self.api.get())
-
-    @events.on('server.version')
-    async def on_server_version(self, line: str, version: str):
-        """
-        When the server version is detected by the console.
-
-        :param line: The console log line where the event occurs
-        :param version: The version found
-        """
-        version_file = Path('../server/version.geode')
-        version_file.write_text(version)
-
-        self.version = version
-
-    @events.on('player.connect')
-    async def on_player_connect(self, line: str, gamertag: str, xuid: Optional[str]):
-        """
-        When a player connects to the server. This doesn't mean the player has spawned in the world.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the connected player
-        :param xuid: The xuid of the connected player. Can be None.
-        """
-        self.online.append(gamertag)
-
-        if xuid:
-            user = await lookup_user_v1_guilds_me_users_lookup_get.asyncio_detailed(client=await self.api.get(), whitelist=gamertag)
-
-            if user.status_code == 200:
-                await partial_update_user_v1_guilds_me_users_thorny_id_patch.asyncio(
-                    user.parsed.thorny_id,
-                    client=await self.api.get(),
-                    body=UserUpdate(xuid=xuid)
-                )
-
-    @events.on('player.spawn')
-    async def on_player_spawn(self, line: str, gamertag: str, xuid: Optional[str], pfid: Optional[str]):
-        """
-        When a player spawns in the world, after they have connected.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the player
-        :param xuid: The xuid of the player. Can be None.
-        :param pfid: The pfid of the player. Can be None.
-        """
-        ...
-
-    @events.on('player.disconnect')
-    async def on_player_disconnect(self, line: str, gamertag: str, xuid: Optional[str], pfid: Optional[str]):
-        """
-        When a player disconnects from the server.
-
-        :param line: The console log line where the event occurs
-        :param gamertag: The gamertag of the player
-        :param xuid: The xuid of the player. Can be None.
-        :param pfid: The pfid of the player. Can be None.
-        """
-        self.online.remove(gamertag)
 
     @events.on('backup.hold')
     async def on_backup_hold(self, line: str):
@@ -299,7 +270,7 @@ class BedrockServer:
                 await backup_handler.map_update()
                 self.emit('broadcast.message', f'Map Update complete!')
             elif self.status == 'backup':
-                await backup_handler.backup()
+                self.last_backup = await backup_handler.backup()
         finally:
             await self.send_command('save resume')
 
@@ -315,8 +286,11 @@ class BedrockServer:
     async def on_preemption(self):
         await RelayHandler.relay_preemption(await self.api.get())
 
-        for player in self.online:
-            await self.send_command(f'kick "{player}" by §l§uGeode§r due to server preemption')
+        try:
+            for player in await self.online_players():
+                await self.send_command(f'kick "{player.whitelist}" by §l§uGeode§r due to server preemption')
+        except Exception as e:
+            logger.error(f'Could not kick online players before preemption: {e}')
 
         await self.stop()
 
@@ -331,7 +305,7 @@ class BedrockServer:
         header = " "
         await self.send_command(f'tellraw @a {{"rawtext": [{{"text": "{header}{processed_message}"}}]}}')
 
-        if len(self.online) > 0:
+        if await self.online_players():
             await RelayHandler.relay_message(await self.api.get(), content)
 
     @events.on('broadcast.announcement')

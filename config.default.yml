@@ -1,3 +1,37 @@
+# Server Runtime Configuration
+server:
+  runtime: bds # bds: plain Bedrock Dedicated Server. endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone)
+  # Pins. null follows the latest release through Geode's update flow (backup, install, start, roll back if the
+  # server does not start). A version holds it there. A pin older than what is installed is refused: restore a
+  # backup from before the update instead (a world opened by a newer BDS may not load on an older one).
+  bds:
+    version: null # Used with runtime: bds. e.g. "1.26.70.3"
+  endstone:
+    version: null # e.g. "0.11.17". Endstone installs the BDS version it supports
+    path: /endstone # Endstone's virtual environment. Mount a volume here so it survives image rebuilds
+
+  # Extensions Geode installs, pins, updates (through the update flow above) and removes on each start.
+  # kind: plugin (Endstone plugins; need runtime: endstone) or addon (behaviour/resource packs, installed into the
+  # world in server.properties' level-name and enabled in its world_*_packs.json).
+  # source: {pypi: <package>} or {github: <owner/repo>, asset: <file name pattern>} (addons: GitHub only).
+  # version: null follows the latest release; a version pins it. enabled: false removes it on the next start.
+  # strict: true rolls an update back if this extension does not load afterwards; otherwise it is only reported.
+  # A GitHub release may carry a target.json asset, {"minecraft": "<oldest BDS it runs on>"}: releases for a newer
+  # BDS than the server runs are passed over (Amethyst publishes one).
+  # Plugins and packs installed by hand are listed by GET /extensions and never changed. Removing an entry here
+  # leaves what it installed in place, as unmanaged.
+  extensions:
+    - name: endweave # Lets clients on other protocol versions join (https://github.com/EndstoneMC/endweave)
+      kind: plugin
+      source: {pypi: endstone-endweave}
+    # - name: amethyst
+    #   kind: addon
+    #   source: {github: ProtocolPav/amethyst, asset: "amethyst-v*.zip"}
+    #   strict: true # Roll back an update after which Amethyst does not load
+    #   load_check: # Log patterns (regular expressions) on top of Geode's own pack checks
+    #     expect: '\[Amethyst\] Loaded'
+    #     errors: '\[Amethyst\] Error loading'
+
 # Backup Configuration
 backup:
   enabled: true
@@ -58,7 +92,7 @@ restarts:
 
 # Update Configuration
 updates:
-  auto_update_on_start: true
+  auto_update_on_start: true # When Geode starts, apply a pending update through the update flow (backup, roll back on failure)
   auto_update_if_empty: true # If server is empty for 20 minutes and updates are available, apply them
 
 # Maintenance Mode Configuration

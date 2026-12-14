@@ -6,6 +6,7 @@ dependencies = [
     "demoji==1.1.0",
     "httpx==0.28.1",
     "jproperties==2.1.2",
+    "packaging==26.4",
     "pydantic==2.11.9",
     "pyventus==0.7.1",
     "pyyaml==6.0.2",
@@ -31,7 +32,12 @@ nexuscore-client = { workspace = true }
 [dependency-groups]
 dev = [
     "openapi-python-client>=0.29.0",
+    "pytest>=8.3",
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["hatchling"]

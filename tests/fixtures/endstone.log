@@ -1,0 +1,25 @@
+[19:58:38] [Main/INFO]: setting up server logging...
+[19:58:38] [Main/INFO]: Starting Server
+[19:58:38] [Main/INFO]: Version: 1.26.70.3
+[19:58:38] [Main/INFO]: Level Name: test
+[19:58:38] [Main/INFO]: This server is running Endstone version: 0.11.17 (Minecraft: 26.70)
+[19:58:39] [Main/INFO]: [Spark] Loading spark v0.6.3
+[19:58:57] [Main/WARNING]: Configured pack (id: 1ced0423-4bcf-4970-9749-b047e89d365c, version: 2.18.1) was not found and was ignored
+[19:59:02] [Main/INFO]: Pack Stack - [00] Amethyst BP (id: 5f5ab0ea-79f8-4d1c-b283-0b7d05a538a9, version: 2.20.1) @ behavior_packs/amethyst
+[19:59:03] [Main/INFO]: [Scripting] [Amethyst] Loaded Block Components
+[19:59:06] [Main/INFO]: Signed in to signaling service successfully
+[19:59:12] [Main/INFO]: Server started.
+[19:59:13] [Server/INFO]: Packet limit config updated
+[19:59:13] [Server/INFO]: [Spark] Enabling spark v0.6.3
+[19:59:25] [Server/INFO]: Player connected: ProtocolPav, xuid: 2535407687256024
+[19:59:35] [Server/ERROR]: Unknown command: /spark. Please check that the command exists and that you have permission to use it.
+[20:02:34] [Server/INFO]: [Spark] Tick #297 lasted 554.40ms (5942.04% change from the 9.18ms baseline).
+[20:04:18] [Server/INFO]: Saving...
+[20:04:19] [Server/INFO]: Data saved. Files are now ready to be copied.
+[20:04:19] [Server/INFO]: test/db/025970.log:526783, test/db/025971.ldb:2119924, test/db/025972.ldb:2102622, test/db/CURRENT:16, test/db/MANIFEST-025968:368, test/level.dat:3087, test/level.dat_old:3087, test/levelname.txt:8
+[20:04:25] [Server/INFO]: [Spark] Tick #2377 lasted 834.00ms (8989.15% change from the 9.18ms baseline).
+[20:04:37] [Server/INFO]: Changes to the world are resumed.
+[20:07:40] [Server/INFO]: Player disconnected: ProtocolPav, xuid: 2535407687256024, pfid: FB4D3BB6F1297C9D
+[20:26:22] [Server/ERROR]: A previous save has not been completed.
+[20:26:22] [Server/INFO]: Server stop requested.
+[20:26:23] [Main/INFO]: Stopping server...

@@ -7,10 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
-from jproperties import Properties
 from sanic.log import logger, Colors
 
-from src.handlers.backup import BackupHandler
 from src.handlers.restoration import RestorationHandler
 
 if TYPE_CHECKING:
@@ -259,29 +257,10 @@ class UpdateManager:
 
     async def _backup(self) -> str:
         """
-        A full backup: through save hold while the server runs, straight from disk while it is stopped.
+        A full backup: through save hold while the server runs, straight from disk while it is stopped. Taken by the
+        operation runner, whose world lane the update holds, so it does not wait in the queue.
         """
-        if self.server.status == 'started':
-            before = self.server.last_backup
-            await self.geode.initiate_save('backup')
-            while self.server.status != 'started':
-                if not self.server.running:
-                    raise UpdateFailed('The server stopped during the backup')
-                await asyncio.sleep(1)
-            if self.server.last_backup == before or self.server.last_backup is None:
-                raise UpdateFailed('The backup before the update failed')
-            return self.server.last_backup
-
-        if self.server.running:
-            raise UpdateFailed(f'Cannot back up while the server is {self.server.status}')
-
-        return await BackupHandler.from_disk(self._level_name()).backup()
-
-    def _level_name(self) -> str:
-        properties = Properties()
-        with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
-            properties.load(file)
-        return properties.properties['level-name']
+        return await self.geode.operations.backup_now()
 
     async def _stop(self):
         await self.server.stop()

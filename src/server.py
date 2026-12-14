@@ -20,9 +20,9 @@ from src.runtimes import ServerRuntime, get_runtime
 
 from sanic.log import logger, Colors
 
-from src.handlers.backup import BackupHandler
 from src.handlers.relay import RelayHandler
 from src.handlers.config import ConfigHandler
+from src.operations.models import ServerStopped
 from src.parsing import default_parsers, parse_line
 
 from pyventus.events import EventLinker, AsyncIOEventEmitter
@@ -33,13 +33,14 @@ from nexuscore.models import ConnectionIn, ConnectionInType, OnlineMember
 class BedrockServer:
     __process: asyncio.subprocess.Process | None
     _stopping: bool = False
-    last_backup: str | None = None  # Path of the last successful backup, as RestorationHandler takes it
     __tasks: list[asyncio.Task]
     __event_emitter = AsyncIOEventEmitter()
     config: ConfigHandler = ConfigHandler()
     api: ManagedAPIClient = ManagedAPIClient()
     events: EventLinker = EventLinker
-    status: Literal['stopped', 'started', 'backup', 'map_update'] = 'stopped'
+    # The server's own state only. Work in progress (backups, renders, updates) is tracked by the OperationRunner.
+    status: Literal['stopped', 'starting', 'started', 'stopping'] = 'stopped'
+    saving: bool = False  # A save hold is active (set by the world lane); the backup parsers only run meanwhile
     runtime: ServerRuntime
     properties: dict[str, str]
     start_time: datetime | None = None
@@ -55,6 +56,7 @@ class BedrockServer:
         self.extensions = extensions or ExtensionManager(server_settings(self.config).extensions, self.runtime)
         self.__process = None
         self.startup_log: list[str] = []
+        self._waiters: list[tuple[tuple[str, ...], asyncio.Future]] = []
 
         self.parsers = default_parsers()
 
@@ -70,6 +72,30 @@ class BedrockServer:
         await self.__process.stdin.drain()
         await asyncio.sleep(sleep)
 
+    def expect(self, *names: str) -> asyncio.Future:
+        """
+        A future for the next console event with one of these names, resolving to (name, args). Create it before
+        sending the command it answers. It fails with ServerStopped if the process exits first.
+        """
+        future = asyncio.get_running_loop().create_future()
+        self._waiters.append((names, future))
+        return future
+
+    def __resolve_waiters(self, name: str, args: tuple):
+        for waiter in list(self._waiters):
+            names, future = waiter
+            if future.done():
+                self._waiters.remove(waiter)
+            elif name in names:
+                future.set_result((name, args))
+                self._waiters.remove(waiter)
+
+    def __fail_waiters(self, exit_code: int):
+        waiters, self._waiters = self._waiters, []
+        for _, future in waiters:
+            if not future.done():
+                future.set_exception(ServerStopped(f'The server exited (code {exit_code})'))
+
     async def __server_output(self):
         """
         Processes the Minecraft BDS output and fires any events
@@ -83,10 +109,11 @@ class BedrockServer:
 
             self.__record_startup(line)
 
-            parsed = parse_line(self.parsers, line, self.status)
+            parsed = parse_line(self.parsers, line, self.saving)
             if parsed and parsed.name == 'server.start':
                 self.started_at = time.monotonic()
             if parsed:
+                self.__resolve_waiters(parsed.name, parsed.args)
                 self.emit(parsed.name, line, *parsed.args)
 
             if not parsed and line: # Check that a line exists so it wont print empty lines
@@ -110,6 +137,8 @@ class BedrockServer:
         Exit codes work the same for every runtime, unlike crash messages in the log.
         """
         exit_code = await self.__process.wait()
+        self.saving = False
+        self.__fail_waiters(exit_code)
 
         if exit_code != 0 and not self._stopping:
             logger.error(f'Server process exited unexpectedly with code {exit_code}')
@@ -124,48 +153,56 @@ class BedrockServer:
         on its own (see UpdateManager).
         """
         if not self.__process or self.__process.returncode is not None and self.status == 'stopped':
-            await self.runtime.prepare()
-            await self.extensions.prepare()
-            await installation.ensure_unmined()
-
-            prop_file = Properties()
-            with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
-                prop_file.load(file)
-            self.properties = prop_file.properties
-            for prop, val in self.properties.items():
-                logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
-
-            self._stopping = False
-            self.startup_log = []
-            self.started_at = None
-            # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
-            # stderr goes into stdout so an unread pipe can never fill up and block the server.
-            self.__process = await asyncio.subprocess.create_subprocess_exec(
-                *self.runtime.command(),
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                limit= 1024 * 512,
-                cwd=self.runtime.server_dir,
-                env=self.runtime.env(),
-                start_new_session=True)
-            logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
-
-            self.start_time = datetime.now()
-
-            self.__tasks = [
-                asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output"),
-                asyncio.create_task(self.__watch_exit(), name=f"Bedrock Server Exit Watcher"),
-            ]
+            self.status = 'starting'
+            try:
+                await self.__launch()
+            except BaseException:
+                self.status = 'stopped'
+                raise
         elif self.__process and self.__process.returncode is None:
             raise InternalServerError('Cannot start the server because it is already running')
         elif self.status != 'stopped':
             raise InternalServerError(f'Cannot start the server. Required Status: stopped. Current status: {self.status}')
 
+    async def __launch(self):
+        await self.runtime.prepare()
+        await self.extensions.prepare()
+        await installation.ensure_unmined()
+
+        prop_file = Properties()
+        with open(self.runtime.server_dir / 'server.properties', 'rb') as file:
+            prop_file.load(file)
+        self.properties = prop_file.properties
+        for prop, val in self.properties.items():
+            logger.debug(f'{Colors.GREY}{prop}{Colors.END} = {val}')
+
+        self._stopping = False
+        self.startup_log = []
+        self.started_at = None
+        # Own process group, so kill() also reaches anything the runtime spawns (e.g. Endstone's bedrock_server).
+        # stderr goes into stdout so an unread pipe can never fill up and block the server.
+        self.__process = await asyncio.subprocess.create_subprocess_exec(
+            *self.runtime.command(),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+            limit= 1024 * 512,
+            cwd=self.runtime.server_dir,
+            env=self.runtime.env(),
+            start_new_session=True)
+        logger.debug(f'Created {self.runtime.name} server process with PID {self.__process.pid}')
+
+        self.start_time = datetime.now()
+
+        self.__tasks = [
+            asyncio.create_task(self.__server_output(), name=f"Bedrock Server Output"),
+            asyncio.create_task(self.__watch_exit(), name=f"Bedrock Server Exit Watcher"),
+        ]
+
     async def stop(self):
         if self.__process and self.__process.returncode is None and self.status == 'started':
             self._stopping = True
-            await self.send_command('save resume')
+            self.status = 'stopping'
             await self.send_command('stop')
         elif not self.__process or self.__process.returncode is not None:
             raise InternalServerError('Cannot stop the server because it is not running')
@@ -255,32 +292,6 @@ class BedrockServer:
         await self.on_server_stop(exit_code)
 
         await RelayHandler.relay_crash(await self.api.get())
-
-    @events.on('backup.hold')
-    async def on_backup_hold(self, line: str):
-        await self.send_command('save query')
-
-    @events.on('backup.query')
-    async def on_backup_query(self, line: str, *file_list: tuple):
-        backup_handler = BackupHandler(file_list, self.properties['level-name'])
-
-        try:
-            if self.status == 'map_update':
-                self.emit('broadcast.announcement', f'A Map Update is in progress. Expect reduced server performance.')
-                await backup_handler.map_update()
-                self.emit('broadcast.message', f'Map Update complete!')
-            elif self.status == 'backup':
-                self.last_backup = await backup_handler.backup()
-        finally:
-            await self.send_command('save resume')
-
-    @events.on('backup.error')
-    async def on_backup_error(self, line: str):
-        await self.send_command('save query')
-
-    @events.on('backup.resume')
-    async def on_backup_resume(self, line: str):
-        self.status = 'started'
 
     @events.on('preemption')
     async def on_preemption(self):

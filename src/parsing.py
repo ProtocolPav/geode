@@ -4,8 +4,6 @@ from dataclasses import dataclass
 from src.models import EventParser
 
 
-SAVING = ('backup', 'map_update')
-
 
 @dataclass
 class ParsedLine:
@@ -24,23 +22,23 @@ def default_parsers() -> list[EventParser]:
         # Endstone may print a logger name first, e.g. "[Server] Server started."
         EventParser('server.start', re.compile(r'^(?:\[[^\]]+\] )?Server started', re.IGNORECASE)),
 
-        # Backup Events, only while a backup or map render holds saves. Outside one, a line such as a
+        # Save hold replies, only while the world lane holds saves. Outside a hold, a line such as a
         # timestamp ("12:00") would otherwise look like the save query file list.
-        EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE), statuses=SAVING),
-        EventParser('backup.hold.error', re.compile(r'The command is already running', re.IGNORECASE), statuses=SAVING),
-        EventParser('backup.query', re.compile(r'(?:^|,\s*)([^:]+):(\d+)(?=\s*(?:,|$))', re.IGNORECASE), 'findall', 'ignore', statuses=SAVING),
-        EventParser('backup.error', re.compile(r'A previous save has not been completed', re.IGNORECASE), statuses=SAVING),
-        EventParser('backup.resume', re.compile(r'Changes to the world are resumed', re.IGNORECASE), statuses=SAVING),
+        EventParser('backup.hold', re.compile(r'Saving', re.IGNORECASE), while_saving=True),
+        EventParser('backup.hold.error', re.compile(r'The command is already running', re.IGNORECASE), while_saving=True),
+        EventParser('backup.query', re.compile(r'(?:^|,\s*)([^:]+):(\d+)(?=\s*(?:,|$))', re.IGNORECASE), 'findall', 'ignore', while_saving=True),
+        EventParser('backup.error', re.compile(r'A previous save has not been completed', re.IGNORECASE), while_saving=True),
+        EventParser('backup.resume', re.compile(r'Changes to the world are resumed', re.IGNORECASE), while_saving=True),
     ]
 
 
-def parse_line(parsers: list[EventParser], line: str, status: str | None = None) -> ParsedLine | None:
+def parse_line(parsers: list[EventParser], line: str, saving: bool = False) -> ParsedLine | None:
     """
     Match a console line (prefix already stripped) against the parsers, first match wins.
-    Parsers limited to certain statuses are skipped unless the server has one of them.
+    Parsers for save hold replies are skipped unless a hold is active.
     """
     for event in parsers:
-        if event.statuses is not None and status not in event.statuses:
+        if event.while_saving and not saving:
             continue
 
         if event.check_type == 'findall':

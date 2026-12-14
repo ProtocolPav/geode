@@ -9,30 +9,24 @@ from sanic_ext.extensions.openapi.definitions import RequestBody, Response
 
 from src.geode import Geode
 from src.models.controls import Command
+from src.models.operations import OperationModel
+from src.routes.operations import accepted
 
 controls_blueprint = Blueprint('controls', '/controls')
 
 @controls_blueprint.post('/stop')
 @openapi.definition(response=[
-    Response(status=201, description="Server stopped"),
-    Response(status=500, description="Unable to stop")
+    Response(OperationModel.doc_schema(), status=202, description="Stop queued; follow it with GET /operations/{id}"),
 ])
 async def stop(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.server.stop()
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('stop', 'API'))
 
 @controls_blueprint.post('/start')
 @openapi.definition(response=[
-    Response(status=201, description="Server started"),
-    Response(status=500, description="Unable to start")
+    Response(OperationModel.doc_schema(), status=202, description="Start queued; follow it with GET /operations/{id}"),
 ])
 async def start(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.server.start()
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('start', 'API'))
 
 @controls_blueprint.post('/kill')
 @openapi.definition(response=[
@@ -46,14 +40,10 @@ async def kill(request, geode: Geode):
 
 @controls_blueprint.post('/restart')
 @openapi.definition(response=[
-    Response(status=201, description="Server restarted"),
-    Response(status=500, description="Unable to restart server")
+    Response(OperationModel.doc_schema(), status=202, description="Restart queued; follow it with GET /operations/{id}"),
 ])
 async def restart(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.restart_server()
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('restart', 'API'))
 
 @controls_blueprint.post('/command')
 @openapi.definition(

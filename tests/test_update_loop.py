@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -7,15 +8,32 @@ import pytest
 from src.geode import Geode
 
 
+class Operations:
+    """Stand-in for OperationRunner: records what is submitted."""
+
+    def __init__(self):
+        self.activity = SimpleNamespace(start=lambda: None, empty_since=None)
+        self.submitted = []
+        self.retried = False
+
+    def submit(self, kind, trigger, **params):
+        self.submitted.append(kind)
+        return SimpleNamespace(kind=kind)
+
+    def find(self, kind):
+        return None
+
+    def retry_pending_uploads(self):
+        self.retried = True
+
+
 @pytest.fixture
 def geode():
     async def make():
-        return Geode()
+        server = SimpleNamespace(status='started', running=True, emit=mock.Mock())
+        return Geode(server=server, operations=Operations())
 
     g = asyncio.run(make())
-    g.server.status = 'started'
-    g.updates.apply = mock.AsyncMock()
-    g.server.online_players = mock.AsyncMock(return_value=[])
     g.updates.available_update = mock.AsyncMock(return_value={'minecraft': '1.26.80.1'})
     return g
 
@@ -24,75 +42,79 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def test_players_online_reset_the_timer(geode):
-    geode.empty_since = datetime.now() - timedelta(hours=1)
-    geode.server.online_players.return_value = ['someone']
+def test_not_empty_does_not_update(geode):
+    geode.operations.activity.empty_since = None
     run(geode.update_if_empty_loop())
-    assert geode.empty_since is None
-    geode.updates.apply.assert_not_called()
+    assert geode.operations.submitted == []
 
 
 def test_waits_twenty_minutes(geode):
+    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=5)
     run(geode.update_if_empty_loop())
-    assert geode.empty_since is not None
-    run(geode.update_if_empty_loop())
-    geode.updates.apply.assert_not_called()
+    assert geode.operations.submitted == []
 
 
 def test_updates_after_twenty_empty_minutes(geode):
-    geode.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
-    geode.updates.apply.assert_called_once()
-    assert geode.empty_since is None
+    assert geode.operations.submitted == ['update']
 
 
 def test_no_update_available(geode):
-    geode.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
     geode.updates.available_update.return_value = None
     run(geode.update_if_empty_loop())
-    geode.updates.apply.assert_not_called()
+    assert geode.operations.submitted == []
+
+
+def test_not_while_an_update_is_queued(geode):
+    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.operations.find = lambda kind: object() if kind == 'update' else None
+    run(geode.update_if_empty_loop())
+    assert geode.operations.submitted == []
 
 
 def test_only_while_started(geode):
-    geode.server.status = 'backup'
-    geode.empty_since = datetime.now() - timedelta(minutes=21)
+    geode.server.status = 'stopping'
+    geode.operations.activity.empty_since = datetime.now() - timedelta(minutes=21)
     run(geode.update_if_empty_loop())
-    assert geode.empty_since is None
-    geode.updates.apply.assert_not_called()
+    assert geode.operations.submitted == []
 
 
 @pytest.fixture
 def starting(geode):
     geode.server.status = 'stopped'
-    geode.server.start = mock.AsyncMock()
+    geode.server.running = False
     geode.config['updates'] = {'auto_update_on_start': True}
     return geode
 
 
-def test_start_applies_a_pending_update_through_the_manager(starting):
-    async def apply():
-        starting.server.status = 'started'
-    starting.updates.apply.side_effect = apply
-    with mock.patch.object(type(starting.server), 'running', new_callable=mock.PropertyMock,
-                           side_effect=lambda: starting.server.status == 'started'):
-        run(starting.start_server())
-    starting.updates.apply.assert_called_once()
-    starting.server.start.assert_not_called()
+def test_start_queues_a_pending_update_before_the_start(starting):
+    run(starting.start_server())
+    assert starting.operations.submitted == ['update', 'start']
+    assert starting.operations.retried
 
 
 def test_start_without_auto_update_only_starts(starting):
     starting.config['updates']['auto_update_on_start'] = False
     run(starting.start_server())
     starting.updates.available_update.assert_not_called()
-    starting.server.start.assert_called_once()
+    assert starting.operations.submitted == ['start']
 
 
 def test_start_still_starts_when_the_update_check_fails(starting):
     starting.updates.available_update.side_effect = OSError('offline')
     run(starting.start_server())
-    starting.server.start.assert_called_once()
+    assert starting.operations.submitted == ['start']
 
 
-def test_a_failed_start_is_logged_not_raised(starting):
-    starting.server.start.side_effect = RuntimeError('pin older than installed')
-    run(starting.start_server())
+def test_scheduled_backups_and_renders_only_while_started(geode):
+    run(geode.backup_loop())
+    run(geode.map_render_loop())
+    assert geode.operations.submitted == ['backup', 'map_render']
+
+    geode.operations.submitted.clear()
+    geode.server.status = 'stopped'
+    run(geode.backup_loop())
+    run(geode.map_render_loop())
+    assert geode.operations.submitted == []

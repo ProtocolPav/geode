@@ -11,7 +11,7 @@ from src.handlers.relay import RelayHandler
 from src.handlers.restoration import RestorationHandler
 from src.operations import world
 from src.operations.activity import ActivityTracker
-from src.operations.models import Lane, Operation, OperationFailed, OperationKind
+from src.operations.models import Lane, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import Snapshot, SnapshotStore
 
 if TYPE_CHECKING:
@@ -21,6 +21,9 @@ if TYPE_CHECKING:
 UPLOAD_TIMEOUT = 60 * 60  # seconds a backup's zip and upload may take
 RENDER_TIMEOUT = 3 * 60 * 60  # seconds a map render may take
 STOP_TIMEOUT = 2 * 60  # seconds for the server to stop
+URGENT_STOP_TIMEOUT = 30  # seconds an urgent stop waits for the server to exit before killing it
+# Operations an urgent stop must not cut off: they are part-way through changing the server's files
+NOT_INTERRUPTIBLE = ('update', 'restore')
 START_TIMEOUT = 15 * 60  # seconds for the server to report started (Endstone may download BDS first)
 HISTORY = 100  # finished operations kept for GET /operations
 CANCEL_GRACE = 10  # seconds cancelled operations get to clean up (send save resume) on preemption
@@ -64,6 +67,7 @@ class OperationRunner:
         self.upload_timeout = UPLOAD_TIMEOUT
         self.render_timeout = RENDER_TIMEOUT
         self.stop_timeout = STOP_TIMEOUT
+        self.urgent_stop_timeout = URGENT_STOP_TIMEOUT
         self.start_timeout = START_TIMEOUT
 
     @property
@@ -76,7 +80,15 @@ class OperationRunner:
         """
         Queue an operation and return it. If one of the same kind (and the same backup, for a restore) is already
         queued, the request joins it and gets its id; an update also joins one that is running.
+
+        An urgent stop (urgent=True) goes before everything queued and cancels the operation holding the world lane,
+        so it waits seconds at most. It is refused while an update or restore is changing the server's files.
         """
+        holder = self.world.holder
+        if kind == 'stop' and params.get('urgent') and holder and holder.kind in NOT_INTERRUPTIBLE:
+            raise OperationRefused(f'A {holder.kind} ({holder.id}) is changing the server files and cannot be cut off. '
+                                   f'Wait for it, or kill the server.')
+
         for op in self.active:
             if op.kind != kind or op.params != params:
                 continue
@@ -88,6 +100,10 @@ class OperationRunner:
         self.active.append(op)
         op.task = asyncio.create_task(self._run(op), name=f'Operation {kind} {op.id}')
         logger.info(f'Queued {kind} {op.id} ({trigger})')
+
+        if op.priority < 0 and holder and holder.task and not holder.task.done():
+            logger.warning(f'Urgent stop: cancelling {holder.kind} {holder.id}')
+            holder.task.cancel()
         return op
 
     def get(self, op_id: str) -> Operation | None:
@@ -255,6 +271,10 @@ class OperationRunner:
 
     async def _stop(self, op: Operation) -> dict:
         async with self.world.hold(op, 'stopping the server'):
+            if op.params.get('urgent'):
+                if not self.server.running:
+                    raise OperationFailed('The server is not running')
+                return {'killed': await self.stop_server_urgently(self.urgent_stop_timeout)}
             await self._stop_server()
         return {}
 
@@ -299,6 +319,36 @@ class OperationRunner:
         await self.server.stop()
         await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', self.stop_timeout,
                              'The server did not stop')
+
+    async def stop_server_urgently(self, timeout: float) -> bool:
+        """
+        Stop the server now: ask it to stop, and kill it if it has not exited within `timeout` seconds. A server that
+        is still starting is killed at once (nobody has played on it yet). Returns whether it was killed. For urgent
+        stops and preemption, which do not wait in the queue.
+        """
+        if not self.server.running:
+            return False
+        if self.server.status == 'started':
+            try:
+                await self.server.stop()
+            except Exception as e:
+                logger.warning(f'Could not ask the server to stop: {e}')
+            try:
+                await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', timeout,
+                                     'The server did not stop')
+                return False
+            except OperationFailed as e:
+                logger.warning(f'{e}. Killing it')
+        elif self.server.status == 'stopping':
+            try:
+                await self._wait_for(lambda: not self.server.running, timeout, 'The server did not stop')
+                return False
+            except OperationFailed as e:
+                logger.warning(f'{e}. Killing it')
+        if not self.server.running:  # Exited just now
+            return False
+        await self.server.kill()
+        return True
 
     @staticmethod
     async def _wait_for(condition, timeout: float, message: str, fail_if=None):

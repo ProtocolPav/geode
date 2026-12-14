@@ -11,6 +11,7 @@ import pytest
 from src.handlers.backup import CopyStopped, copy_world
 from src.operations import world
 from src.operations.activity import ActivityTracker
+from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
 from src.server import BedrockServer
@@ -256,6 +257,11 @@ class StubServer:
         self.running = False
         self.status = 'stopped'
 
+    async def kill(self):
+        self.log.append('kill')
+        self.running = False
+        self.status = 'stopped'
+
     async def start(self):
         self.log.append('start')
         self.running = True
@@ -434,3 +440,101 @@ def test_lifecycle_operations_run_in_turn(stub):
         assert [op['id'] for op in runner.describe()['recent']][0] == failed.id
 
     run(scenario())
+
+
+# Urgent stop
+
+
+def blocking_copy(runner, server):
+    """A world copy that never finishes on its own, like one stuck on save query."""
+    async def copy(srv, dst):
+        server.log.append('copy')
+        await asyncio.Event().wait()
+    runner.copy_live_world = copy
+
+
+def test_urgent_stop_cancels_the_world_step_and_goes_first(stub):
+    async def scenario():
+        runner, server = stub()
+        blocking_copy(runner, server)
+        backup = runner.submit('backup', 'schedule')
+        await wait_for(lambda: 'copy' in server.log)
+        restart = runner.submit('restart', 'API')  # queued before the urgent stop
+
+        stop = runner.submit('stop', 'API', urgent=True)
+        assert (await asyncio.wait_for(stop.wait(), 2)).state == 'succeeded', stop.error
+        assert stop.result == {'killed': False}
+        assert (await backup.wait()).state == 'cancelled'
+        assert server.log[:2] == ['copy', 'stop']  # before the restart
+        await restart.wait()
+
+    run(scenario())
+
+
+def test_urgent_stop_kills_a_server_that_does_not_exit(stub):
+    async def scenario():
+        runner, server = stub()
+        runner.urgent_stop_timeout = 0.2
+
+        async def ignored():
+            server.log.append('stop')
+        server.stop = ignored
+
+        op = await runner.submit('stop', 'API', urgent=True).wait()
+        assert op.state == 'succeeded', op.error
+        assert op.result == {'killed': True}
+        assert server.log == ['stop', 'kill'] and not server.running
+
+    run(scenario())
+
+
+def test_urgent_stop_kills_a_server_that_is_still_starting(stub):
+    async def scenario():
+        runner, server = stub()
+        server.status = 'starting'
+        op = await runner.submit('stop', 'API', urgent=True).wait()
+        assert op.result == {'killed': True}
+        assert server.log == ['kill']
+
+    run(scenario())
+
+
+def test_urgent_stop_is_refused_during_an_update(stub):
+    async def scenario():
+        runner, server = stub()
+        release = asyncio.Event()
+
+        async def apply():
+            await release.wait()
+            return SimpleNamespace(outcome='up_to_date', error=None)
+        runner.updates = SimpleNamespace(apply=apply)
+        with mock.patch('src.operations.runner.asdict', lambda result: {'outcome': result.outcome}):
+            update = runner.submit('update', 'API')
+            await wait_for(lambda: runner.world.holder is update)
+            with pytest.raises(OperationRefused, match='update'):
+                runner.submit('stop', 'API', urgent=True)
+            assert not update.task.cancelled()
+            release.set()
+            assert (await update.wait()).state == 'succeeded', update.error
+
+    run(scenario())
+
+
+def test_stop_route_takes_urgent_and_answers_409_when_refused():
+    from sanic.exceptions import SanicException
+    from src.routes.controls import stop
+
+    calls = []
+
+    def submit(kind, trigger, **params):
+        calls.append(params)
+        if params.get('urgent'):
+            raise OperationRefused('An update is changing the server files')
+        return Operation(kind, params=params, triggers=[trigger])
+
+    geode = SimpleNamespace(operations=SimpleNamespace(submit=submit))
+    assert run(stop(SimpleNamespace(args={}), geode)).status == 202
+    with pytest.raises(SanicException) as error:
+        run(stop(SimpleNamespace(args={'urgent': 'true'}), geode))
+    assert error.value.status_code == 409
+    assert calls == [{}, {'urgent': True}]

@@ -162,3 +162,16 @@ def test_string_manifest_versions_become_arrays_in_the_world(server, tmp_path):
             'modules': [{'type': 'script', 'uuid': OTHER}]}))
     AddonWorld(server).install('amethyst', '2.20.1', archive)
     assert enabled(server) == [{'pack_id': BP, 'version': [2, 20, 1]}]
+
+
+def test_switching_from_a_hand_install_replaces_its_world_entries(server, tmp_path):
+    """Prod today: Amethyst was installed by hand and the world lists it. Its folder is removed, then Geode installs it."""
+    (server / 'worlds' / 'Everthorn' / 'world_behavior_packs.json').write_text(json.dumps([
+        {'pack_id': BP, 'version': [2, 18, 1]}, {'pack_id': OTHER, 'version': [1, 0, 0]}]))
+    (server / 'worlds' / 'Everthorn' / 'world_resource_packs.json').write_text(json.dumps([
+        {'pack_id': RP, 'version': [2, 18, 1]}]))
+
+    AddonWorld(server).install('amethyst', '2.0.0', release(tmp_path / 'a.zip'))
+
+    assert enabled(server) == [{'pack_id': BP, 'version': [2, 0, 0]}, {'pack_id': OTHER, 'version': [1, 0, 0]}]
+    assert enabled(server, 'resource') == [{'pack_id': RP, 'version': [2, 0, 0]}]

@@ -1,0 +1,30 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Limits:
+    """
+    Every time limit of the operations, in seconds, in one place. Tests and (later) config pass their own.
+    """
+    # Save hold, world lane
+    hold: float = 30  # BDS acknowledges save hold ("Saving...")
+    query: float = 60  # save query lists the files, retried while "A previous save has not been completed"
+    copy: float = 120  # copying the world files (live or from disk); saving stays paused meanwhile
+    resume_margin: float = 30  # slack on top of the steps above before save resume must be confirmed
+    resume_min: float = 10  # each save resume gets at least this long to be confirmed
+    cancelled_resume: float = 2  # a cancelled operation sends save resume once and waits this long
+    # Upload and render lanes
+    upload: float = 60 * 60
+    render: float = 3 * 60 * 60
+    # Server lifecycle
+    start: float = 15 * 60  # Endstone may download BDS first
+    stop: float = 2 * 60
+    urgent_stop: float = 30  # an urgent stop kills the server after this
+    # Preemption (about 30s of warning in all)
+    cancel_grace: float = 5  # cancelled operations clean up (save resume)
+    preempt_stop: float = 15  # the server exits before it is killed
+
+    @property
+    def resume(self) -> float:
+        """From save hold until save resume must be confirmed: the steps in between, plus slack."""
+        return self.hold + self.query + self.copy + self.resume_margin

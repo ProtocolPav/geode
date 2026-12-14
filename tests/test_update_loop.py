@@ -6,6 +6,7 @@ from unittest import mock
 import pytest
 
 from src.geode import Geode
+from src.operations.context import Limits
 
 
 class Operations:
@@ -13,6 +14,7 @@ class Operations:
 
     def __init__(self):
         self.activity = SimpleNamespace(start=lambda: None, empty_since=None)
+        self.limits = Limits()
         self.submitted = []
         self.retried = False
 

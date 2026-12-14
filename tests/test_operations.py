@@ -1,7 +1,6 @@
 import asyncio
 import threading
 from datetime import datetime, timedelta
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -11,6 +10,7 @@ import pytest
 from src.handlers.backup import CopyStopped, copy_world
 from src.operations import world
 from src.operations.activity import ActivityTracker
+from src.operations.context import Limits
 from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
@@ -128,10 +128,10 @@ def test_unconfirmed_resume_is_sent_again_then_fails_and_alerts(live, alerts):
     async def scenario():
         runner, server = await live.make()
         (live.dir / 'no-resume').touch()
-        runner.copy_live_world = partial(world.copy_live_world, resume_timeout=0.3)
+        # Resume must be confirmed 0.3s after the hold (a negative margin cancels out the other limits)
+        runner.limits = Limits(hold=5, query=5, copy=5, resume_margin=-14.7, resume_min=0.2)
         try:
-            with mock.patch('src.operations.world.RESUME_MIN_WAIT', 0.2):
-                op = await runner.submit('backup', 'test').wait()
+            op = await runner.submit('backup', 'test').wait()
             assert op.state == 'failed'
             assert 'save resume' in op.error
             assert commands(live.dir).count('save resume') == 2
@@ -149,7 +149,7 @@ def test_unacknowledged_hold_times_out_and_still_resumes(live):
     async def scenario():
         runner, server = await live.make()
         (live.dir / 'no-hold').touch()
-        runner.copy_live_world = partial(world.copy_live_world, hold_timeout=0.3)
+        runner.limits = Limits(hold=0.3)
         try:
             op = await runner.submit('backup', 'test').wait()
             assert op.state == 'failed'
@@ -194,7 +194,7 @@ def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_p
             finished.append(True)
             raise CopyStopped('stopped')
 
-        runner.copy_live_world = partial(world.copy_live_world, copy_timeout=0.3)
+        runner.limits = Limits(copy=0.3)
         try:
             with mock.patch('src.operations.world.copy_world', slow_copy):
                 op = await runner.submit('backup', 'test').wait()
@@ -222,7 +222,7 @@ def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
             op.task.cancel()
             await op.wait()
             assert op.state == 'cancelled'
-            assert asyncio.get_running_loop().time() - started < world.CANCELLED_RESUME_WAIT + 1
+            assert asyncio.get_running_loop().time() - started < runner.limits.cancelled_resume + 1
             assert commands(live.dir) == ['save hold', 'save resume']
             assert not server.saving
             assert runner.world.holder is None
@@ -292,7 +292,7 @@ def stub(tmp_path):
                                  activity=Activity(changed))
         runner.copies = 0
 
-        async def copy(srv, dst):
+        async def copy(srv, dst, limits=None):
             runner.copies += 1
             server.log.append('copy')
             files = (('Test/db/000005.ldb', 8), ('Test/level.dat', 4))
@@ -447,7 +447,7 @@ def test_lifecycle_operations_run_in_turn(stub):
 
 def blocking_copy(runner, server):
     """A world copy that never finishes on its own, like one stuck on save query."""
-    async def copy(srv, dst):
+    async def copy(srv, dst, limits=None):
         server.log.append('copy')
         await asyncio.Event().wait()
     runner.copy_live_world = copy
@@ -474,7 +474,7 @@ def test_urgent_stop_cancels_the_world_step_and_goes_first(stub):
 def test_urgent_stop_kills_a_server_that_does_not_exit(stub):
     async def scenario():
         runner, server = stub()
-        runner.urgent_stop_timeout = 0.2
+        runner.limits = Limits(urgent_stop=0.2)
 
         async def ignored():
             server.log.append('stop')

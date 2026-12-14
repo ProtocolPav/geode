@@ -11,6 +11,7 @@ from src.handlers.relay import RelayHandler
 from src.handlers.restoration import RestorationHandler
 from src.operations import world
 from src.operations.activity import ActivityTracker
+from src.operations.context import Limits
 from src.operations.models import Lane, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import Snapshot, SnapshotStore
 
@@ -18,15 +19,9 @@ if TYPE_CHECKING:
     from src.server import BedrockServer
     from src.updates import UpdateManager
 
-UPLOAD_TIMEOUT = 60 * 60  # seconds a backup's zip and upload may take
-RENDER_TIMEOUT = 3 * 60 * 60  # seconds a map render may take
-STOP_TIMEOUT = 2 * 60  # seconds for the server to stop
-URGENT_STOP_TIMEOUT = 30  # seconds an urgent stop waits for the server to exit before killing it
 # Operations an urgent stop must not cut off: they are part-way through changing the server's files
 NOT_INTERRUPTIBLE = ('update', 'restore')
-START_TIMEOUT = 15 * 60  # seconds for the server to report started (Endstone may download BDS first)
 HISTORY = 100  # finished operations kept for GET /operations
-CANCEL_GRACE = 5  # seconds cancelled operations get to clean up (send save resume) on preemption
 
 
 class OperationRunner:
@@ -46,7 +41,7 @@ class OperationRunner:
     """
 
     def __init__(self, server: 'BedrockServer', updates: 'UpdateManager', snapshots: SnapshotStore | None = None,
-                 activity: ActivityTracker | None = None):
+                 activity: ActivityTracker | None = None, limits: Limits = Limits()):
         self.server = server
         self.updates = updates
         self.snapshots = snapshots or SnapshotStore()
@@ -63,12 +58,7 @@ class OperationRunner:
         self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = backup_steps.upload_snapshot
         self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = backup_steps.render_snapshot
         self.restore_files: Callable[[str], Awaitable[None]] = lambda path: RestorationHandler(path).restore_backup()
-        self.copy_timeout = world.COPY_TIMEOUT
-        self.upload_timeout = UPLOAD_TIMEOUT
-        self.render_timeout = RENDER_TIMEOUT
-        self.stop_timeout = STOP_TIMEOUT
-        self.urgent_stop_timeout = URGENT_STOP_TIMEOUT
-        self.start_timeout = START_TIMEOUT
+        self.limits = limits
 
     @property
     def server_path(self):
@@ -152,9 +142,9 @@ class OperationRunner:
         except Exception as e:
             logger.error(f'Could not send the failure alert to Discord: {e}')
 
-    async def cancel_all(self, grace: float = CANCEL_GRACE):
+    async def cancel_all(self):
         """
-        Cancel every queued and running operation, giving them `grace` seconds to clean up (a world step sends save
+        Cancel every queued and running operation, giving them limits.cancel_grace seconds to clean up (a world step sends save
         resume). For preemption: the remaining time goes to stopping the server. A backup whose upload is cancelled
         keeps its snapshot and is uploaded after the next start (retry_pending_uploads).
         """
@@ -162,7 +152,7 @@ class OperationRunner:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.wait(tasks, timeout=grace)
+            await asyncio.wait(tasks, timeout=self.limits.cancel_grace)
 
     def retry_pending_uploads(self):
         for snapshot in self.snapshots.pending_uploads():
@@ -182,11 +172,11 @@ class OperationRunner:
         try:
             if status == 'started':
                 op.step = 'copying the world (save hold)'
-                await self.copy_live_world(self.server, snapshot.path)
+                await self.copy_live_world(self.server, snapshot.path, self.limits)
             else:
                 op.step = 'copying the world from disk'
                 files = await asyncio.to_thread(backup_steps.world_files_on_disk, snapshot.level_name, self.server_path)
-                await world.copy_files(files, snapshot.path, self.server_path, self.copy_timeout)
+                await world.copy_files(files, snapshot.path, self.server_path, self.limits.copy)
             await asyncio.to_thread(backup_steps.copy_extras, snapshot.path, self.server_path)
         except BaseException:
             self.snapshots.discard(snapshot)
@@ -204,7 +194,7 @@ class OperationRunner:
         snapshot = await self._take_snapshot(op)
         try:
             async with self.upload.hold(op, 'uploading the backup'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.upload_timeout)
+                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.limits.upload)
             self.last_backup = path
             return path
         finally:
@@ -222,12 +212,12 @@ class OperationRunner:
 
         try:
             async with self.upload.hold(op, 'uploading'):
-                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.upload_timeout)
+                path = await asyncio.wait_for(self.upload_snapshot(snapshot), self.limits.upload)
         except asyncio.CancelledError:
             raise  # Keeps the pending-upload marker: uploaded after the next start
         except asyncio.TimeoutError:
             snapshot.mark_pending_upload(False)
-            raise OperationFailed(f'The upload took longer than {self.upload_timeout}s')
+            raise OperationFailed(f'The upload took longer than {self.limits.upload:.0f}s')
         except BaseException:
             snapshot.mark_pending_upload(False)
             raise
@@ -252,9 +242,9 @@ class OperationRunner:
                 if self.server.status == 'started':
                     self.server.emit('broadcast.announcement', 'A Map Update is in progress. Expect reduced server performance.')
                 try:
-                    layers = await asyncio.wait_for(self.render_snapshot(snapshot), self.render_timeout)
+                    layers = await asyncio.wait_for(self.render_snapshot(snapshot), self.limits.render)
                 except asyncio.TimeoutError:
-                    raise OperationFailed(f'The map render took longer than {self.render_timeout}s')
+                    raise OperationFailed(f'The map render took longer than {self.limits.render:.0f}s')
         finally:
             self.snapshots.release(snapshot)
 
@@ -274,7 +264,7 @@ class OperationRunner:
             if op.params.get('urgent'):
                 if not self.server.running:
                     raise OperationFailed('The server is not running')
-                return {'killed': await self.stop_server_urgently(self.urgent_stop_timeout)}
+                return {'killed': await self.stop_server_urgently(self.limits.urgent_stop)}
             await self._stop_server()
         return {}
 
@@ -312,12 +302,12 @@ class OperationRunner:
         if self.server.running and self.server.status == 'started':
             return
         await self.server.start()
-        await self._wait_for(lambda: self.server.status == 'started', self.start_timeout,
+        await self._wait_for(lambda: self.server.status == 'started', self.limits.start,
                              'The server did not start', fail_if=lambda: not self.server.running)
 
     async def _stop_server(self):
         await self.server.stop()
-        await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', self.stop_timeout,
+        await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', self.limits.stop,
                              'The server did not stop')
 
     async def stop_server_urgently(self, timeout: float) -> bool:

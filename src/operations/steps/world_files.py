@@ -11,6 +11,7 @@ from jproperties import Properties
 
 from src.handlers.config import ConfigHandler
 from src.operations.models import OperationFailed
+from src.operations.steps.server_files import copy_tree
 from src.operations.steps.threads import Stopped, run_stoppable
 
 SERVER_PATH = Path('../server/')
@@ -90,7 +91,7 @@ def copy_extras(dst: Path, server_path: Path = SERVER_PATH, config: ConfigHandle
         target = dst / extra_file.relative_to(server_path)
 
         if extra_file.is_dir():
-            shutil.copytree(extra_file, target, dirs_exist_ok=True)
+            copy_tree(extra_file, target)  # Skips packs mounted from the host: they are not the server's to back up
         elif extra_file.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(extra_file, target)

@@ -348,28 +348,48 @@ def test_extension_that_does_not_load_is_reported(setup):
     asyncio.run(scenario())
 
 
-def test_restoring_keeps_a_mounted_pack_and_skips_snapshot_markers(tmp_path):
+def test_restoring_never_writes_into_a_mounted_pack_and_keeps_what_the_backup_lacks(tmp_path):
     from src.operations.snapshots import SnapshotStore
-    from src.operations.steps import server_files
+    from src.operations.steps import server_files, world_files
 
     server = tmp_path / 'server'
-    packs = server / 'worlds' / 'Test' / 'behavior_packs'
-    mounted = packs / 'amethyst'
+    world = server / 'worlds' / 'Test'
+    mounted = world / 'behavior_packs' / 'amethyst'
     mounted.mkdir(parents=True)
-    (mounted / 'manifest.json').write_text('host file')
-    (packs / 'old.json').write_text('old')
-    (server / 'worlds' / 'Test' / 'level.dat').write_text('new world')
+    (mounted / 'manifest.json').write_text('host v1')
+    (world / 'behavior_packs' / 'old').mkdir()
+    (world / 'level.dat').write_text('old world')
+    (server / 'server.properties').write_text('level-name=Test\n')
+    ismount = lambda p: os.fspath(p) == os.fspath(mounted)
 
     store = SnapshotStore(tmp_path / 'snapshots')
-    with store.new('Test', pending_upload=True) as snapshot:
-        (snapshot.path / 'worlds' / 'Test').mkdir(parents=True)
-        (snapshot.path / 'worlds' / 'Test' / 'level.dat').write_text('old world')
-
-    ismount = lambda p: os.fspath(p) == os.fspath(mounted)
     with mock.patch('src.operations.steps.server_files.is_mount', side_effect=ismount):
+        with store.new('Test', pending_upload=True) as snapshot:
+            (snapshot.path / 'worlds' / 'Test').mkdir(parents=True)
+            (snapshot.path / 'worlds' / 'Test' / 'level.dat').write_text('old world')
+            world_files.copy_extras(snapshot.path, server)
+        assert not (snapshot.path / 'worlds' / 'Test' / 'behavior_packs' / 'amethyst').exists()  # not backed up
+
+        # Since the backup: the host updated its pack, the world changed, another world and a config file appeared
+        (mounted / 'manifest.json').write_text('host v2')
+        (world / 'level.dat').write_text('new world')
+        (world / 'behavior_packs' / 'new').mkdir()
+        (server / 'worlds' / 'Other').mkdir()
+        (server / 'worlds' / 'Other' / 'level.dat').write_text('other world')
+        (server / 'config' / 'pack-uuid').mkdir(parents=True)
+        (server / 'config' / 'pack-uuid' / 'secrets.json').write_text('{}')
+        (snapshot.path / 'config').mkdir()
+        (snapshot.path / 'config' / 'variables.json').write_text('{}')
+        # A backup made before this fix holds the mounted pack's files: they must not be written back
+        (snapshot.path / 'worlds' / 'Test' / 'behavior_packs' / 'amethyst').mkdir(parents=True)
+        (snapshot.path / 'worlds' / 'Test' / 'behavior_packs' / 'amethyst' / 'manifest.json').write_text('host v1')
+
         asyncio.run(server_files.restore_snapshot(snapshot, server))
 
-    assert (server / 'worlds' / 'Test' / 'level.dat').read_text() == 'old world'
-    assert (mounted / 'manifest.json').read_text() == 'host file'
-    assert not (packs / 'old.json').exists()
+    assert (world / 'level.dat').read_text() == 'old world'
+    assert (mounted / 'manifest.json').read_text() == 'host v2'
+    assert (world / 'behavior_packs' / 'old').exists() and not (world / 'behavior_packs' / 'new').exists()
+    assert (server / 'worlds' / 'Other' / 'level.dat').read_text() == 'other world'
+    assert (server / 'config' / 'pack-uuid' / 'secrets.json').exists()
+    assert (server / 'config' / 'variables.json').exists()
     assert not (server / 'snapshot.json').exists() and not (server / 'pending-upload').exists()

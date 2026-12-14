@@ -38,24 +38,34 @@ def is_mount(path: Path) -> bool:
 
 
 def copy_tree(source: Path, target: Path) -> int:
-    """Copy a folder, skipping mount points inside it. Returns the number of files copied."""
+    """
+    Copy a folder into target, over what is there, skipping mount points on either side: a mounted folder is never
+    copied, and never written into. Returns the number of files copied.
+    """
+    if is_mount(target):
+        return 0
     target.mkdir(parents=True, exist_ok=True)
     files = 0
     for item in source.iterdir():
+        destination = target / item.name
         if item.is_symlink():
-            (target / item.name).symlink_to(os.readlink(item))
+            if destination.is_symlink() or destination.is_file():
+                destination.unlink()
+            destination.symlink_to(os.readlink(item))
             files += 1
         elif item.is_dir():
             if not is_mount(item):
-                files += copy_tree(item, target / item.name)
+                files += copy_tree(item, destination)
         else:
-            shutil.copy2(item, target / item.name)
+            shutil.copy2(item, destination)
             files += 1
     return files
 
 
 def remove_tree(path: Path) -> None:
     """Delete a folder's contents but never descend into a mount point, and keep any folder that holds one."""
+    if is_mount(path):
+        return
     for item in path.iterdir():
         if item.is_symlink() or not item.is_dir():
             item.unlink()
@@ -81,13 +91,28 @@ def replace(source: Path, target: Path) -> None:
         shutil.copy2(source, target)
 
 
+REPLACED_WHOLE = ('plugins',)  # Folders put back exactly as backed up: a plugin added since must not stay
+
+
 def put_in_place(source: Path, server_path: Path = SERVER_PATH, skip: tuple[str, ...] = ()) -> None:
-    """Replace each top-level file and folder of the server with the one in source (a backup's content)."""
+    """
+    Put a backup's content (source) into the server folder:
+    - each world in it (worlds/<level>) replaces that world; other worlds are left alone.
+    - plugins/ and single files are replaced.
+    - other folders (config/) only get the files the backup has: files it does not have are kept.
+    """
     for item in source.iterdir():
         if item.name in skip:
             continue
+        target = server_path / item.name
         logger.debug(f'Restoring {item.name}')
-        replace(item, server_path / item.name)
+        if item.name == 'worlds' and item.is_dir():
+            for world in item.iterdir():
+                replace(world, target / world.name)
+        elif item.is_dir() and item.name not in REPLACED_WHOLE:
+            copy_tree(item, target)
+        else:
+            replace(item, target)
 
 
 def _download(backup_name: str, dst: Path, stop: threading.Event | None = None):

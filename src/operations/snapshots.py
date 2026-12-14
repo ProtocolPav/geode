@@ -11,6 +11,7 @@ from sanic.log import logger
 SNAPSHOT_ROOT = Path('../server/backups/snapshots/')
 INFO_FILE = 'snapshot.json'  # Written when a snapshot is complete; a folder without it is a broken copy
 PENDING_UPLOAD = 'pending-upload'  # Marks a backup whose upload has not finished, to retry after a restart
+UPLOAD_FAILED = 'failed'  # The marker's content when the upload failed (rather than being cut off)
 META_FILES = (INFO_FILE, PENDING_UPLOAD)
 
 
@@ -21,6 +22,7 @@ class Snapshot:
     level_name: str
     refs: int = 0
     complete: bool = False
+    uploading: bool = False  # A backup operation is queued or running for it (in memory: not after a restart)
 
     @property
     def world(self) -> Path:
@@ -30,12 +32,22 @@ class Snapshot:
     def pending_upload(self) -> bool:
         return (self.path / PENDING_UPLOAD).exists()
 
+    @property
+    def upload_failed(self) -> bool:
+        try:
+            return (self.path / PENDING_UPLOAD).read_text() == UPLOAD_FAILED
+        except OSError:
+            return False
+
     def mark_pending_upload(self, pending: bool):
         marker = self.path / PENDING_UPLOAD
         if pending:
             marker.touch()
         else:
             marker.unlink(missing_ok=True)
+
+    def mark_upload_failed(self):
+        (self.path / PENDING_UPLOAD).write_text(UPLOAD_FAILED)
 
     def files(self) -> list[Path]:
         """The snapshot's content, without Geode's own marker files."""
@@ -132,6 +144,7 @@ class SnapshotStore:
             self.discard(snapshot)
 
     def pending_uploads(self) -> list[Snapshot]:
+        """Backups not uploaded yet: cut off (preemption, crash) or failed (at most one is kept)."""
         return [s for s in self.snapshots if s.pending_upload]
 
     def cleanup(self):

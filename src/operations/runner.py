@@ -8,7 +8,7 @@ from sanic.log import logger
 from src.handlers.relay import RelayHandler
 from src.operations.activity import ActivityTracker
 from src.operations.context import Ctx, Limits
-from src.operations.kinds import RUN
+from src.operations.kinds import RUN, backup
 from src.operations.models import Lanes, Operation, OperationKind, OperationRefused
 from src.operations.snapshots import SnapshotStore
 from src.operations.steps import Steps
@@ -152,6 +152,5 @@ class OperationRunner:
             await asyncio.wait(tasks, timeout=self.limits.cancel_grace)
 
     def retry_pending_uploads(self):
-        for snapshot in self.snapshots.pending_uploads():
-            if not any(op.params.get('snapshot') is snapshot for op in self.active):
-                self.submit('backup', 'upload interrupted before', snapshot=self.snapshots.acquire(snapshot))
+        """At start: upload the backups an earlier run did not (cut off, or failed)."""
+        backup.retry_uploads(self.ctx(), 'not uploaded before')

@@ -583,3 +583,61 @@ def test_an_update_backs_up_locally_rolls_back_from_it_and_uploads_it_after(stub
         assert (await upload.wait()).state == 'succeeded', upload.error
 
     run(scenario())
+
+
+def test_a_failed_upload_is_kept_and_retried_after_the_next_successful_one(stub, alerts):
+    async def scenario():
+        runner, server = stub()
+        uploads = runner.steps.upload
+        down = {'network': True}
+
+        async def upload(snapshot):
+            if down['network']:
+                raise OSError('network unreachable')
+            return await uploads(snapshot)
+        runner.steps.upload = upload
+
+        failed = await runner.submit('backup', 'schedule').wait()
+        assert failed.state == 'failed' and 'kept' in failed.error
+        kept = runner.snapshots.pending_uploads()
+        assert len(kept) == 1 and kept[0].upload_failed
+
+        # A newer failure replaces it: at most one failed backup is kept
+        await runner.submit('backup', 'schedule').wait()
+        assert runner.snapshots.pending_uploads() != kept and len(runner.snapshots.pending_uploads()) == 1
+        assert not kept[0].path.exists()
+        kept = runner.snapshots.pending_uploads()
+
+        # The network is back: the next backup succeeds and queues the kept one
+        down['network'] = False
+        assert (await runner.submit('backup', 'schedule').wait()).state == 'succeeded'
+        retry = next(op for op in [*runner.active, *runner.history] if op.triggers == ['retrying a failed upload'])
+        assert retry.params['snapshot'] is kept[0]
+        assert (await retry.wait()).state == 'succeeded', retry.error
+        assert runner.snapshots.pending_uploads() == []
+        assert len(uploads.seen) == 2
+
+    run(scenario())
+
+
+def test_a_kept_backup_that_fails_again_is_dropped(stub, alerts):
+    async def scenario():
+        runner, server = stub()
+
+        async def upload(snapshot):
+            raise OSError('bucket gone')
+        runner.steps.upload = upload
+
+        await runner.submit('backup', 'schedule').wait()
+        kept = runner.snapshots.pending_uploads()[0]
+
+        # Geode restarts: the kept backup is retried at start, fails again, and is dropped
+        runner, server = stub()
+        runner.steps.upload = upload
+        runner.retry_pending_uploads()
+        retry = runner.find('backup')
+        assert (await retry.wait()).state == 'failed' and 'dropped' in retry.error
+        assert runner.snapshots.pending_uploads() == []
+        assert kept.path.exists()  # deleted once it is not the latest
+
+    run(scenario())

@@ -8,7 +8,8 @@ from unittest import mock
 
 import pytest
 
-from src.operations.steps.world_files import CopyStopped, copy_world
+from src.operations.steps.threads import Stopped
+from src.operations.steps.world_files import copy_world
 from src.operations.activity import ActivityTracker
 from src.operations.context import Limits
 from src.operations.models import Operation, OperationRefused
@@ -193,7 +194,7 @@ def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_p
             while not stop.wait(0.01):  # a huge world on a slow disk
                 pass
             finished.append(True)
-            raise CopyStopped('stopped')
+            raise Stopped('stopped')
 
         runner.limits = Limits(copy=0.3)
         try:
@@ -236,7 +237,7 @@ def test_copy_world_stops_when_asked(tmp_path):
     server_dir = make_server_dir(tmp_path / 'server')
     stop = threading.Event()
     stop.set()
-    with pytest.raises(CopyStopped):
+    with pytest.raises(Stopped):
         copy_world((('Test/level.dat', 4),), tmp_path / 'copy', server_dir, stop)
 
 

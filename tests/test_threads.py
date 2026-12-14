@@ -84,3 +84,19 @@ def test_run_to_end_finishes_before_a_cancellation_goes_on():
         assert finished.is_set()
 
     asyncio.run(scenario())
+
+
+def test_copying_the_extra_files_stops_when_asked(tmp_path):
+    from src.operations.steps import world_files
+    server = tmp_path / 'server'
+    (server / 'worlds' / 'Test' / 'behavior_packs').mkdir(parents=True)
+    (server / 'server.properties').write_text('level-name=Test\n')
+    stop = threading.Event()
+    stop.set()
+    config = {'backup': {'include_addons': True, 'include_server_files': True}}
+    try:
+        world_files.copy_extras(tmp_path / 'dst', server, stop, config)
+        assert False, 'not stopped'
+    except Stopped:
+        pass
+    assert not (tmp_path / 'dst' / 'server.properties').exists()

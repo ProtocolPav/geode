@@ -97,6 +97,6 @@ async def take_snapshot(op: Operation, ctx: Ctx, pending_upload: bool = False) -
         else:
             op.step = 'copying the world from disk'
             files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, ctx.server_path)
-            await ctx.steps.copy_world(files, snapshot.path, ctx.server_path, ctx.limits.copy)
+            await ctx.steps.copy_world(files, snapshot.path, ctx.server_path, ctx.limits.disk_copy)
         await ctx.steps.copy_extras(snapshot.path, ctx.server_path)
     return snapshot

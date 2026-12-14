@@ -18,7 +18,8 @@ class Limits:
     # Save hold, world lane
     hold: float = 30  # BDS acknowledges save hold ("Saving...")
     query: float = 60  # save query lists the files, retried while "A previous save has not been completed"
-    copy: float = 120  # copying the world files (live or from disk); saving stays paused meanwhile
+    copy: float = 120  # copying the world files while saving is paused
+    disk_copy: float = 30 * 60  # copying the world files of a stopped server (no save hold at stake)
     resume_margin: float = 30  # slack on top of the steps above before save resume must be confirmed
     resume_min: float = 10  # each save resume gets at least this long to be confirmed
     cancelled_resume: float = 2  # a cancelled operation sends save resume once and waits this long

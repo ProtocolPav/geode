@@ -3,11 +3,11 @@ The low-level work operations are made of, grouped by what it works on. Nothing 
 lanes: operations in src.operations.kinds call these steps in order.
 """
 
-import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
 
 from src.operations.steps import archive, save_hold, server_files, unmined, world_files
+from src.operations.steps.threads import run_stoppable
 
 
 @dataclass
@@ -20,7 +20,7 @@ class Steps:
     # (file_list, dst, server_dir, timeout) -> copies world files, stoppable
     copy_world: Callable[..., Any] = world_files.copy_files
     # (dst, server_dir) -> copies the packs and server files a backup includes
-    copy_extras: Callable[..., Any] = lambda dst, server_dir: asyncio.to_thread(world_files.copy_extras, dst, server_dir)
+    copy_extras: Callable[..., Any] = lambda dst, server_dir: run_stoppable(world_files.copy_extras, dst, server_dir)
     # (snapshot) -> zips and uploads, returns the backup's path
     upload: Callable[..., Any] = archive.upload_snapshot
     # (snapshot) -> {'completed': [...], 'failed': [...]}

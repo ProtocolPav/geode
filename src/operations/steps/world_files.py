@@ -18,7 +18,6 @@ SERVER_PATH = Path('../server/')
 COPY_CHUNK = 1024 * 1024  # bytes copied between checks of the stop flag
 
 
-CopyStopped = Stopped  # A world copy was stopped through its stop flag (time limit or cancellation)
 
 
 def level_name(server_path: Path = SERVER_PATH) -> str:
@@ -32,7 +31,7 @@ def copy_world(file_list: tuple, dst: Path, server_path: Path = SERVER_PATH, sto
     """
     Copy the world files `save query` listed into dst/worlds/, each cut at the length BDS reported: past it, a file
     may hold writes made after the save hold. Runs in a thread, which asyncio cannot interrupt, so it checks `stop`
-    every COPY_CHUNK bytes and raises CopyStopped once it is set.
+    every COPY_CHUNK bytes and raises Stopped once it is set.
 
     :param file_list: (path relative to worlds/, length) pairs, as BDS lists them
     """
@@ -48,7 +47,7 @@ def copy_world(file_list: tuple, dst: Path, server_path: Path = SERVER_PATH, sto
         with open(source, 'rb') as src, open(target, 'wb') as out:
             while remaining > 0:
                 if stop is not None and stop.is_set():
-                    raise CopyStopped(f'Stopped while copying {file_name}')
+                    raise Stopped(f'Stopped while copying {file_name}')
                 chunk = src.read(min(COPY_CHUNK, remaining))
                 if not chunk:
                     break
@@ -65,8 +64,12 @@ def world_files_on_disk(level: str, server_path: Path = SERVER_PATH) -> tuple:
     return file_list
 
 
-def copy_extras(dst: Path, server_path: Path = SERVER_PATH, config: ConfigHandler | None = None):
-    """The packs and server files a backup includes, as the backup settings choose."""
+def copy_extras(dst: Path, server_path: Path = SERVER_PATH, stop: threading.Event | None = None,
+                config: ConfigHandler | None = None):
+    """
+    The packs and server files a backup includes, as the backup settings choose. Checks `stop` between items, like
+    copy_world.
+    """
     config = config or ConfigHandler()
     backup_config = config.get('backup', {})
     extra_files = []
@@ -88,6 +91,8 @@ def copy_extras(dst: Path, server_path: Path = SERVER_PATH, config: ConfigHandle
         )]
 
     for extra_file in extra_files:
+        if stop is not None and stop.is_set():
+            raise Stopped(f'Stopped while copying {extra_file.name}')
         target = dst / extra_file.relative_to(server_path)
 
         if extra_file.is_dir():

@@ -10,7 +10,7 @@ from src.utils.base import BaseModel
 class UpdateResultModel(BaseModel):
     started_at: datetime
     finished_at: datetime | None
-    outcome: Literal['running', 'up_to_date', 'updated', 'rolled_back', 'failed']
+    outcome: Literal['running', 'up_to_date', 'updated', 'rolled_back', 'failed', 'cancelled']
     previous: dict[str, str | None]
     target: dict[str, str]
     backup: str | None

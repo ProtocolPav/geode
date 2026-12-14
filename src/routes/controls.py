@@ -3,36 +3,47 @@ from pathlib import Path
 
 import sanic
 from sanic import Request, Blueprint
+from sanic.exceptions import SanicException
 
 from sanic_ext import validate, openapi
 from sanic_ext.extensions.openapi.definitions import RequestBody, Response
 
 from src.geode import Geode
 from src.models.controls import Command
+from src.models.operations import OperationModel
+from src.operations.models import OperationRefused
+from src.routes.operations import accepted
 
 controls_blueprint = Blueprint('controls', '/controls')
 
+def submit(geode: Geode, kind: str, **params) -> sanic.HTTPResponse:
+    try:
+        return accepted(geode.operations.submit(kind, 'API', **params))
+    except OperationRefused as e:
+        raise SanicException(str(e), status_code=409)
+
+
 @controls_blueprint.post('/stop')
 @openapi.definition(response=[
-    Response(status=201, description="Server stopped"),
-    Response(status=500, description="Unable to stop")
+    Response(OperationModel.doc_schema(), status=202, description="Stop queued; follow it with GET /operations/{id}"),
+    Response(status=409, description="The server is not running, or an urgent stop was refused: an update or restore "
+                                     "is changing the server files"),
 ])
+@openapi.parameter('urgent', bool, 'query', description=(
+    'Stop now: go before everything queued, cancel the backup or map render copying the world (save resume is '
+    'sent), and kill the server if it has not exited within 30 seconds. Refused during an update or restore.'))
 async def stop(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.server.stop()
-
-    return sanic.empty(status=201)
+    if request.args.get('urgent', '').lower() in ('1', 'true', 'yes'):
+        return submit(geode, 'stop', urgent=True)
+    return submit(geode, 'stop')
 
 @controls_blueprint.post('/start')
 @openapi.definition(response=[
-    Response(status=201, description="Server started"),
-    Response(status=500, description="Unable to start")
+    Response(OperationModel.doc_schema(), status=202, description="Start queued; follow it with GET /operations/{id}"),
+    Response(status=409, description="The server is already running"),
 ])
 async def start(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.server.start()
-
-    return sanic.empty(status=201)
+    return submit(geode, 'start')
 
 @controls_blueprint.post('/kill')
 @openapi.definition(response=[
@@ -46,14 +57,10 @@ async def kill(request, geode: Geode):
 
 @controls_blueprint.post('/restart')
 @openapi.definition(response=[
-    Response(status=201, description="Server restarted"),
-    Response(status=500, description="Unable to restart server")
+    Response(OperationModel.doc_schema(), status=202, description="Restart queued; follow it with GET /operations/{id}"),
 ])
 async def restart(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.restart_server()
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('restart', 'API'))
 
 @controls_blueprint.post('/command')
 @openapi.definition(

@@ -8,22 +8,22 @@ FIXTURES = Path(__file__).parent / 'fixtures'
 
 def events(log: str, runtime=None) -> list[tuple[str, tuple]]:
     """
-    Replays a log, following the status like BedrockServer does: a backup starts just before the
+    Replays a log, following the save hold like the world lane does: it starts just before the
     'Saving...' line (Geode sends save hold) and ends when the world resumes.
     """
     runtime = runtime or BdsRuntime()
     parsers = default_parsers()
-    status = 'stopped'
+    saving = False
     found = []
     for raw in (FIXTURES / log).read_text().splitlines():
         line = runtime.message(raw)
         if line.startswith('Saving'):
-            status = 'backup'
-        parsed = parse_line(parsers, line, status)
+            saving = True
+        parsed = parse_line(parsers, line, saving)
         if parsed:
             found.append((parsed.name, parsed.args))
-            if parsed.name in ('server.start', 'backup.resume'):
-                status = 'started'
+            if parsed.name == 'backup.resume':
+                saving = False
     return found
 
 
@@ -40,7 +40,7 @@ def test_backup_query_file_list():
 
 
 def test_backup_query_is_not_printed():
-    parsed = parse_line(default_parsers(), 'Everthorn/level.dat:3000', 'backup')
+    parsed = parse_line(default_parsers(), 'Everthorn/level.dat:3000', saving=True)
     assert parsed.name == 'backup.query' and not parsed.propagate
 
 
@@ -53,14 +53,14 @@ def test_plain_lines_do_not_match():
 def test_backup_lines_ignored_outside_a_backup():
     parsers = default_parsers()
     for line in ['Everthorn/level.dat:3000', 'Saving...', 'Changes to the world are resumed.']:
-        assert parse_line(parsers, line, 'started') is None
+        assert parse_line(parsers, line, saving=False) is None
 
 
 def test_name_colon_number_is_not_a_file_list_outside_a_backup():
     # Any "name:number" line looks like the save query file list, so it only counts during a backup
     parsers = default_parsers()
-    assert parse_line(parsers, 'Players online:3', 'started') is None
-    assert parse_line(parsers, 'Players online:3', 'backup').name == 'backup.query'
+    assert parse_line(parsers, 'Players online:3') is None
+    assert parse_line(parsers, 'Players online:3', saving=True).name == 'backup.query'
 
 
 def test_endstone_log_events_in_order():

@@ -16,6 +16,11 @@ PRIORITY: dict[str, int] = {
     'backup': 1,
     'map_render': 2,
 }
+URGENT = -1  # An urgent stop goes before everything
+
+
+class OperationRefused(Exception):
+    """The operation cannot be queued now; the message says why and what to do instead."""
 
 
 class OperationFailed(Exception):
@@ -40,7 +45,7 @@ class Operation:
 
     @property
     def priority(self) -> int:
-        return PRIORITY[self.kind]
+        return URGENT if self.params.get('urgent') else PRIORITY[self.kind]
 
     @property
     def finished(self) -> bool:

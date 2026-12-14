@@ -12,6 +12,7 @@ from sanic.log import logger, Colors
 
 EMPTY_CHECK_INTERVAL = 300  # seconds between checks for an empty server
 EMPTY_UPDATE_AFTER = timedelta(minutes=20)  # how long the server must be empty before updating
+PREEMPT_STOP_TIMEOUT = 15  # seconds the server gets to exit on preemption before it is killed
 
 
 class Geode:
@@ -66,11 +67,15 @@ class Geode:
 
     async def preempt(self):
         """
-        The VM is about to go away (about 30 seconds): cancel queued and running operations, so the remaining time
-        goes to stopping the server cleanly. Interrupted uploads are retried after the next start.
+        The VM is about to go away (about 30 seconds). Cancel queued and running operations (at most 5s; a save hold
+        is resumed), tell Discord and kick players (at most 5s each), then stop the server, killing it if it has not
+        exited within 15s. Returns with the server stopped, whatever state it was in. Interrupted uploads are retried
+        after the next start.
         """
         await self.operations.cancel_all()
-        self.server.emit('preemption')
+        await self.server.announce_preemption()
+        if await self.operations.stop_server_urgently(PREEMPT_STOP_TIMEOUT):
+            logger.warning('The server did not stop in time for the preemption and was killed')
 
     async def update_if_empty_loop(self):
         """

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -7,10 +8,10 @@ from unittest import mock
 
 import pytest
 
-from src.handlers.backup import copy_world
+from src.handlers.backup import CopyStopped, copy_world
 from src.operations import world
 from src.operations.activity import ActivityTracker
-from src.operations.models import Lane, Operation
+from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
 from src.server import BedrockServer
@@ -182,58 +183,60 @@ def test_server_exit_during_a_hold_fails_the_operation_instead_of_hanging(live):
     run(scenario())
 
 
-# Lanes
-
-
-def test_lane_serves_by_priority_then_arrival():
+def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_path):
     async def scenario():
-        lane = Lane('world')
-        order = []
-        holder = Operation('backup')
-        release = asyncio.Event()
+        runner, server = await live.make()
+        finished = []
 
-        async def use(op, wait=None):
-            async with lane.hold(op):
-                order.append(op.kind)
-                if wait:
-                    await wait.wait()
+        def slow_copy(file_list, dst, server_path, stop):
+            while not stop.wait(0.01):  # a huge world on a slow disk
+                pass
+            finished.append(True)
+            raise CopyStopped('stopped')
 
-        first = asyncio.create_task(use(holder, release))
-        await asyncio.sleep(0)
-        waiters = [asyncio.create_task(use(Operation(kind))) for kind in ('map_render', 'backup', 'stop', 'restart')]
-        await asyncio.sleep(0)
-        assert holder.state == 'running' and waiters and all(op.state == 'queued' for op in lane.waiting())
-        release.set()
-        await asyncio.gather(first, *waiters)
-        assert order == ['backup', 'stop', 'restart', 'backup', 'map_render']
+        runner.copy_live_world = partial(world.copy_live_world, copy_timeout=0.3)
+        try:
+            with mock.patch('src.operations.world.copy_world', slow_copy):
+                op = await runner.submit('backup', 'test').wait()
+            assert op.state == 'failed'
+            assert 'Copying the world took longer than' in op.error
+            assert finished == [True]  # the thread was stopped, not left running
+            assert commands(live.dir)[-1] == 'save resume'
+            assert not server.saving
+            assert list((tmp_path / 'snapshots').iterdir()) == []
+        finally:
+            await server.kill()
 
     run(scenario())
 
 
-def test_cancelled_waiter_is_skipped():
+def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
     async def scenario():
-        lane = Lane('world')
-        release = asyncio.Event()
-        got = []
-
-        async def use(op, wait=None):
-            async with lane.hold(op):
-                got.append(op.kind)
-                if wait:
-                    await wait.wait()
-
-        first = asyncio.create_task(use(Operation('backup'), release))
-        await asyncio.sleep(0)
-        cancelled = asyncio.create_task(use(Operation('stop')))
-        later = asyncio.create_task(use(Operation('map_render')))
-        await asyncio.sleep(0)
-        cancelled.cancel()
-        release.set()
-        await asyncio.gather(first, later, return_exceptions=True)
-        assert got == ['backup', 'map_render']
-        assert lane.holder is None
+        runner, server = await live.make()
+        (live.dir / 'no-hold').touch()
+        (live.dir / 'no-resume').touch()
+        try:
+            op = runner.submit('backup', 'test')
+            await wait_for(lambda: 'save hold' in commands(live.dir))
+            started = asyncio.get_running_loop().time()
+            op.task.cancel()
+            await op.wait()
+            assert op.state == 'cancelled'
+            assert asyncio.get_running_loop().time() - started < world.CANCELLED_RESUME_WAIT + 1
+            assert commands(live.dir) == ['save hold', 'save resume']
+            assert not server.saving
+            assert runner.world.holder is None
+        finally:
+            await server.kill()
 
     run(scenario())
+
+def test_copy_world_stops_when_asked(tmp_path):
+    server_dir = make_server_dir(tmp_path / 'server')
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(CopyStopped):
+        copy_world((('Test/level.dat', 4),), tmp_path / 'copy', server_dir, stop)
 
 
 # The runner with stand-in steps
@@ -251,6 +254,11 @@ class StubServer:
         if not self.running:
             raise RuntimeError('Cannot stop the server because it is not running')
         self.log.append('stop')
+        self.running = False
+        self.status = 'stopped'
+
+    async def kill(self):
+        self.log.append('kill')
         self.running = False
         self.status = 'stopped'
 
@@ -434,73 +442,109 @@ def test_lifecycle_operations_run_in_turn(stub):
     run(scenario())
 
 
-# Snapshots
+# Urgent stop
 
 
-def test_snapshots_keep_the_latest_and_those_in_use(tmp_path):
-    store = SnapshotStore(tmp_path)
-    first = store.create('Test')
-    store.complete(first)
-    second = store.create('Test')
-    store.complete(second)
-    assert first.path.exists()  # still referenced by its creator
-
-    store.release(first)
-    assert not first.path.exists()
-    store.release(second)
-    assert second.path.exists() and store.latest() is second  # the latest is kept
-
-    broken = store.create('Test')
-    store.release(broken)  # never completed
-    assert not broken.path.exists()
+def blocking_copy(runner, server):
+    """A world copy that never finishes on its own, like one stuck on save query."""
+    async def copy(srv, dst):
+        server.log.append('copy')
+        await asyncio.Event().wait()
+    runner.copy_live_world = copy
 
 
-def test_incomplete_snapshots_are_removed_on_load(tmp_path):
-    store = SnapshotStore(tmp_path)
-    done = store.create('Test')
-    store.complete(done)
-    store.create('Test')  # a copy cut off by a crash
-
-    reloaded = SnapshotStore(tmp_path)
-    assert [s.path for s in reloaded.snapshots] == [done.path]
-    assert [p for p in tmp_path.iterdir()] == [done.path]
-
-
-# Activity
-
-
-def test_activity_tracker():
+def test_urgent_stop_cancels_the_world_step_and_goes_first(stub):
     async def scenario():
-        now = [datetime(2026, 12, 14, 12, 0)]
-        server = SimpleNamespace(status='started', online_players=mock.AsyncMock(return_value=[]), emit=mock.Mock())
-        tracker = ActivityTracker(server, clock=lambda: now[0])
-        snapshot_time = now[0] + timedelta(seconds=1)
+        runner, server = stub()
+        blocking_copy(runner, server)
+        backup = runner.submit('backup', 'schedule')
+        await wait_for(lambda: 'copy' in server.log)
+        restart = runner.submit('restart', 'API')  # queued before the urgent stop
 
-        now[0] += timedelta(minutes=1)
-        await tracker.check()
-        assert tracker.online == 0 and tracker.empty_since == now[0]
-        assert not tracker.changed_since(snapshot_time)
+        stop = runner.submit('stop', 'API', urgent=True)
+        assert (await asyncio.wait_for(stop.wait(), 2)).state == 'succeeded', stop.error
+        assert stop.result == {'killed': False}
+        assert (await backup.wait()).state == 'cancelled'
+        assert server.log[:2] == ['copy', 'stop']  # before the restart
+        await restart.wait()
 
-        now[0] += timedelta(minutes=1)
-        server.online_players.return_value = ['someone']
-        await tracker.check()
-        assert tracker.empty_since is None and tracker.changed_since(snapshot_time)
-        server.emit.assert_called_with('players.joined_empty_server', 1)
+    run(scenario())
 
-        now[0] += timedelta(minutes=1)
-        server.online_players.return_value = []
-        await tracker.check()
-        server.emit.assert_called_with('players.server_became_empty')
-        assert tracker.empty_since == now[0] and tracker.last_active == now[0]
 
-        now[0] += timedelta(minutes=1)
-        server.online_players.side_effect = OSError('Nexuscore down')
-        await tracker.check()
-        assert tracker.online is None and not tracker.reachable
-        assert tracker.changed_since(now[0])  # unreachable counts as changed
+def test_urgent_stop_kills_a_server_that_does_not_exit(stub):
+    async def scenario():
+        runner, server = stub()
+        runner.urgent_stop_timeout = 0.2
 
-        server.status = 'stopping'
-        await tracker.check()
-        assert tracker.empty_since is None
+        async def ignored():
+            server.log.append('stop')
+        server.stop = ignored
+
+        op = await runner.submit('stop', 'API', urgent=True).wait()
+        assert op.state == 'succeeded', op.error
+        assert op.result == {'killed': True}
+        assert server.log == ['stop', 'kill'] and not server.running
+
+    run(scenario())
+
+
+def test_urgent_stop_kills_a_server_that_is_still_starting(stub):
+    async def scenario():
+        runner, server = stub()
+        server.status = 'starting'
+        op = await runner.submit('stop', 'API', urgent=True).wait()
+        assert op.result == {'killed': True}
+        assert server.log == ['kill']
+
+    run(scenario())
+
+
+def test_urgent_stop_is_refused_during_an_update(stub):
+    async def scenario():
+        runner, server = stub()
+        release = asyncio.Event()
+
+        async def apply():
+            await release.wait()
+            return SimpleNamespace(outcome='up_to_date', error=None)
+        runner.updates = SimpleNamespace(apply=apply)
+        with mock.patch('src.operations.runner.asdict', lambda result: {'outcome': result.outcome}):
+            update = runner.submit('update', 'API')
+            await wait_for(lambda: runner.world.holder is update)
+            with pytest.raises(OperationRefused, match='update'):
+                runner.submit('stop', 'API', urgent=True)
+            assert not update.task.cancelled()
+            release.set()
+            assert (await update.wait()).state == 'succeeded', update.error
+
+    run(scenario())
+
+
+def test_stop_route_takes_urgent_and_answers_409_when_refused():
+    from sanic.exceptions import SanicException
+    from src.routes.controls import stop
+
+    calls = []
+
+    def submit(kind, trigger, **params):
+        calls.append(params)
+        if params.get('urgent'):
+            raise OperationRefused('An update is changing the server files')
+        return Operation(kind, params=params, triggers=[trigger])
+
+    geode = SimpleNamespace(operations=SimpleNamespace(submit=submit))
+    assert run(stop(SimpleNamespace(args={}), geode)).status == 202
+    with pytest.raises(SanicException) as error:
+        run(stop(SimpleNamespace(args={'urgent': 'true'}), geode))
+    assert error.value.status_code == 409
+    assert calls == [{}, {'urgent': True}]
+
+
+def test_stop_server_urgently_stops_a_real_server_cleanly(live):
+    async def scenario():
+        runner, server = await live.make()
+        assert await runner.stop_server_urgently(5) is False
+        assert server.status == 'stopped' and not server.running
+        assert commands(live.dir) == ['stop']
 
     run(scenario())

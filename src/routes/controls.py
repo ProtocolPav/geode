@@ -3,6 +3,7 @@ from pathlib import Path
 
 import sanic
 from sanic import Request, Blueprint
+from sanic.exceptions import SanicException
 
 from sanic_ext import validate, openapi
 from sanic_ext.extensions.openapi.definitions import RequestBody, Response
@@ -10,6 +11,7 @@ from sanic_ext.extensions.openapi.definitions import RequestBody, Response
 from src.geode import Geode
 from src.models.controls import Command
 from src.models.operations import OperationModel
+from src.operations.models import OperationRefused
 from src.routes.operations import accepted
 
 controls_blueprint = Blueprint('controls', '/controls')
@@ -17,8 +19,17 @@ controls_blueprint = Blueprint('controls', '/controls')
 @controls_blueprint.post('/stop')
 @openapi.definition(response=[
     Response(OperationModel.doc_schema(), status=202, description="Stop queued; follow it with GET /operations/{id}"),
+    Response(status=409, description="Urgent stop refused: an update or restore is changing the server files"),
 ])
+@openapi.parameter('urgent', bool, 'query', description=(
+    'Stop now: go before everything queued, cancel the backup or map render copying the world (save resume is '
+    'sent), and kill the server if it has not exited within 30 seconds. Refused during an update or restore.'))
 async def stop(request, geode: Geode):
+    if request.args.get('urgent', '').lower() in ('1', 'true', 'yes'):
+        try:
+            return accepted(geode.operations.submit('stop', 'API', urgent=True))
+        except OperationRefused as e:
+            raise SanicException(str(e), status_code=409)
     return accepted(geode.operations.submit('stop', 'API'))
 
 @controls_blueprint.post('/start')

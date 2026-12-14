@@ -183,7 +183,9 @@ class AddonWorld:
                     installed.append(read_pack(folder))
 
             for pack_type in PACK_TYPES:
-                self._enable(pack_type, [p for p in installed if p.type == pack_type], [p.uuid for p in old])
+                # Also replaces entries a hand install left for the same packs, e.g. when switching to a managed addon
+                self._enable(pack_type, [p for p in installed if p.type == pack_type],
+                             [p.uuid for p in old] + [p.uuid for p in installed])
 
         return installed
 

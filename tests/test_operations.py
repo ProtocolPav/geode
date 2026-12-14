@@ -7,8 +7,7 @@ from unittest import mock
 
 import pytest
 
-from src.handlers.backup import CopyStopped, copy_world
-from src.operations import world
+from src.operations.steps.world_files import CopyStopped, copy_world
 from src.operations.activity import ActivityTracker
 from src.operations.context import Limits
 from src.operations.models import Operation, OperationRefused
@@ -196,7 +195,7 @@ def test_a_copy_over_its_time_limit_is_stopped_and_the_hold_released(live, tmp_p
 
         runner.limits = Limits(copy=0.3)
         try:
-            with mock.patch('src.operations.world.copy_world', slow_copy):
+            with mock.patch('src.operations.steps.world_files.copy_world', slow_copy):
                 op = await runner.submit('backup', 'test').wait()
             assert op.state == 'failed'
             assert 'Copying the world took longer than' in op.error

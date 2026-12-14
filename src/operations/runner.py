@@ -6,14 +6,13 @@ from typing import TYPE_CHECKING, Awaitable, Callable
 
 from sanic.log import logger
 
-from src.handlers import backup as backup_steps
 from src.handlers.relay import RelayHandler
-from src.handlers.restoration import RestorationHandler
-from src.operations import world
 from src.operations.activity import ActivityTracker
 from src.operations.context import Limits
 from src.operations.models import Lane, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import Snapshot, SnapshotStore
+from src.operations.steps import archive, save_hold, unmined, world_files
+from src.operations.steps.restore_files import RestorationHandler
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
@@ -54,9 +53,9 @@ class OperationRunner:
         self.last_backup: str | None = None
 
         # The steps, replaceable in tests
-        self.copy_live_world: Callable[..., Awaitable[tuple]] = world.copy_live_world
-        self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = backup_steps.upload_snapshot
-        self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = backup_steps.render_snapshot
+        self.copy_live_world: Callable[..., Awaitable[tuple]] = save_hold.copy_live_world
+        self.upload_snapshot: Callable[[Snapshot], Awaitable[str]] = archive.upload_snapshot
+        self.render_snapshot: Callable[[Snapshot], Awaitable[dict]] = unmined.render_snapshot
         self.restore_files: Callable[[str], Awaitable[None]] = lambda path: RestorationHandler(path).restore_backup()
         self.limits = limits
 
@@ -168,16 +167,16 @@ class OperationRunner:
         if status not in ('started', 'stopped') or (status == 'stopped' and self.server.running):
             raise OperationFailed(f'Cannot copy the world while the server is {status}')
 
-        snapshot = self.snapshots.create(backup_steps.level_name(self.server_path))
+        snapshot = self.snapshots.create(world_files.level_name(self.server_path))
         try:
             if status == 'started':
                 op.step = 'copying the world (save hold)'
                 await self.copy_live_world(self.server, snapshot.path, self.limits)
             else:
                 op.step = 'copying the world from disk'
-                files = await asyncio.to_thread(backup_steps.world_files_on_disk, snapshot.level_name, self.server_path)
-                await world.copy_files(files, snapshot.path, self.server_path, self.limits.copy)
-            await asyncio.to_thread(backup_steps.copy_extras, snapshot.path, self.server_path)
+                files = await asyncio.to_thread(world_files.world_files_on_disk, snapshot.level_name, self.server_path)
+                await world_files.copy_files(files, snapshot.path, self.server_path, self.limits.copy)
+            await asyncio.to_thread(world_files.copy_extras, snapshot.path, self.server_path)
         except BaseException:
             self.snapshots.discard(snapshot)
             raise

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Literal
 
 from sanic.log import logger, Colors
 
-from src.handlers.restoration import RestorationHandler
+from src.operations.steps.restore_files import RestorationHandler
 
 if TYPE_CHECKING:
     from src.geode import Geode

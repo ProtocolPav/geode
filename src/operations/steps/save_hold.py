@@ -3,13 +3,12 @@ The world lane's one step that touches the live world: save hold -> save query -
 Every wait has a time limit, and the hold is always released, so a save hold can never outlive its operation.
 """
 import asyncio
-import threading
 import time
 from typing import TYPE_CHECKING
 
 from sanic.log import logger
 
-from src.handlers.backup import copy_world
+from src.operations.steps.world_files import copy_files
 from src.operations.context import Limits
 from src.operations.models import OperationFailed
 
@@ -39,26 +38,6 @@ async def copy_live_world(server: 'BedrockServer', dst, limits: Limits = Limits(
             await _resume(server, resume_deadline, limits)
         finally:
             server.saving = False
-
-
-async def copy_files(file_list: tuple, dst, server_path, timeout: float):
-    """
-    Copy world files in a thread, within a time limit. On the time limit or a cancellation the thread is told to stop
-    and awaited, so the copy never keeps running behind an operation that has ended.
-    """
-    stop = threading.Event()
-    copy = asyncio.ensure_future(asyncio.to_thread(copy_world, file_list, dst, server_path, stop))
-    try:
-        await asyncio.wait_for(asyncio.shield(copy), timeout)
-    except BaseException as e:
-        stop.set()
-        try:
-            await copy
-        except BaseException:
-            pass
-        if isinstance(e, asyncio.TimeoutError):
-            raise OperationFailed(f'Copying the world took longer than {timeout:.0f}s') from None
-        raise
 
 
 async def _query(server: 'BedrockServer', timeout: float) -> tuple:

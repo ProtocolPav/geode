@@ -114,15 +114,14 @@ def setup(tmp_path, relay):
         runtime = cls(server_dir, update)
         server = BedrockServer(runtime, extensions or Extensions())
         server.status = 'stopped'
-        operations = SimpleNamespace(backup_now=mock.AsyncMock(side_effect=backup_now))
-        geode = SimpleNamespace(server=server, operations=operations)
+        geode = SimpleNamespace(server=server)
         manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', start_timeout=5, load_check_delay=0)
         return manager, runtime, server
 
     backup = SimpleNamespace(error=None, server_running=None)
 
-    async def backup_now():
-        # The runner backs up through save hold or from disk; here only the order matters
+    async def back_up():
+        # The update operation backs up through save hold or from disk; here only the order matters
         backup.server_running = backup.server.running
         if backup.error:
             raise backup.error
@@ -133,10 +132,14 @@ def setup(tmp_path, relay):
         backup.server = server
         return manager, runtime, server
 
-    restoration = mock.AsyncMock()
+    back_up_mock = mock.AsyncMock(side_effect=back_up)
+    restoration = mock.AsyncMock()  # puts the backup's world back
 
-    with mock.patch('src.updates.server_files.restore_backup', restoration):
-        yield SimpleNamespace(make=make_and_track, backup=backup, restoration=restoration, dir=server_dir)
+    async def apply(manager):
+        return await manager.apply(back_up_mock, restoration)
+
+    yield SimpleNamespace(make=make_and_track, apply=apply, backup=backup, back_up=back_up_mock,
+                          restoration=restoration, dir=server_dir)
 
 
 async def finish(server):
@@ -146,7 +149,7 @@ async def finish(server):
 
 def test_nothing_to_update(setup):
     manager, runtime, server = setup.make(None)
-    result = asyncio.run(manager.apply())
+    result = asyncio.run(setup.apply(manager))
     assert result.outcome == 'up_to_date'
     assert runtime.installs == []
 
@@ -154,14 +157,14 @@ def test_nothing_to_update(setup):
 def test_update_from_stopped(setup):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': '2.0'})
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'updated', result.error
             assert server.status == 'started'
             assert runtime.installed['endstone'] == '2.0'
             assert result.previous['endstone'] == '1.0'
             assert result.backup == '../server/backups/hourly/Test_before_update.zip'
-            manager.geode.operations.backup_now.assert_awaited_once()
+            setup.back_up.assert_awaited_once()
         finally:
             await finish(server)
 
@@ -171,7 +174,7 @@ def test_update_from_stopped(setup):
 def test_failed_start_rolls_back(setup):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': 'broken'})
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'rolled_back', result.error
             assert 'did not start' in result.error
@@ -179,7 +182,7 @@ def test_failed_start_rolls_back(setup):
             assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
             assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
             assert (setup.dir / 'behavior_packs' / 'vanilla.json').read_text() == '1.0'
-            setup.restoration.assert_awaited_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with()
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -190,13 +193,13 @@ def test_failed_start_rolls_back(setup):
 def test_runtime_without_snapshot_rolls_back_by_reinstalling(setup, tmp_path):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': 'broken'}, ReinstallRuntime)
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'rolled_back', result.error
             assert not (tmp_path / 'snapshot').exists()
             assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
             assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
-            setup.restoration.assert_awaited_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with()
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -208,7 +211,7 @@ def test_failed_backup_changes_nothing(setup):
     async def scenario():
         manager, runtime, server = setup.make({'endstone': '2.0'})
         setup.backup.error = OSError('disk full')
-        result = await manager.apply()
+        result = await setup.apply(manager)
         assert result.outcome == 'failed'
         assert 'disk full' in result.error
         assert runtime.installs == []
@@ -226,11 +229,11 @@ def test_running_server_is_backed_up_live_then_stopped(setup):
                 break
             await asyncio.sleep(0.1)
 
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'updated', result.error
             assert setup.backup.server_running, 'backed up before the server was stopped'
-            manager.geode.operations.backup_now.assert_awaited_once()
+            setup.back_up.assert_awaited_once()
             assert runtime.installed['endstone'] == '2.0'
             assert server.status == 'started'
         finally:
@@ -244,7 +247,7 @@ def test_one_update_at_a_time(setup):
         manager, runtime, server = setup.make({'endstone': '2.0'})
         async with manager.lock:
             with pytest.raises(UpdateInProgress):
-                await manager.apply()
+                await setup.apply(manager)
 
     asyncio.run(scenario())
 
@@ -284,7 +287,7 @@ def test_extension_updates_are_part_of_the_version_set(setup):
         extensions = Extensions(update={'amethyst': '2'})
         manager, runtime, server = setup.make(None, extensions=extensions)
         assert await manager.available_update() == {'amethyst': '2'}
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'updated', result.error
             assert result.previous == {'minecraft': '1.0', 'endstone': '1.0', 'amethyst': '1'}
@@ -302,7 +305,7 @@ def test_runtime_update_still_runs_the_plugin_check(setup):
     async def scenario():
         extensions = Extensions(configured=True)
         manager, runtime, server = setup.make({'endstone': '2.0'}, extensions=extensions)
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'updated', result.error
             assert extensions.installs == [{}]
@@ -316,13 +319,13 @@ def test_strict_extension_that_does_not_load_rolls_back(setup):
     async def scenario():
         extensions = Extensions(update={'amethyst': '2'}, problems={'amethyst': ['not in the pack stack']}, strict=True)
         manager, runtime, server = setup.make(None, extensions=extensions)
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'rolled_back', result.error
             assert 'amethyst did not load' in result.error
             assert result.warnings == ['amethyst: not in the pack stack']
             assert extensions.installs == [{'amethyst': '2'}, {'amethyst': '1'}]
-            setup.restoration.assert_awaited_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with()
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -334,7 +337,7 @@ def test_extension_that_does_not_load_is_reported(setup):
     async def scenario():
         extensions = Extensions(update={'amethyst': '2'}, problems={'amethyst': ['not in the pack stack']})
         manager, runtime, server = setup.make(None, extensions=extensions)
-        result = await manager.apply()
+        result = await setup.apply(manager)
         try:
             assert result.outcome == 'updated', result.error
             assert result.warnings == ['amethyst: not in the pack stack']

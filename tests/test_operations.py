@@ -15,6 +15,7 @@ from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
 from src.operations.steps import Steps, server_life
+from src.updates import UpdateResult
 from src.server import BedrockServer
 from tests.test_lifecycle import FakeRuntime, wait_for
 
@@ -395,10 +396,18 @@ def test_stopped_server_is_backed_up_from_disk(stub):
 def test_restore_backs_up_first_then_stops_restores_and_starts(stub):
     async def scenario():
         runner, server = stub()
+        runner.steps.upload.release.clear()
         op = await runner.submit('restore', 'API', path='daily/Test_old.zip').wait()
         assert op.state == 'succeeded', op.error
         assert server.log == ['copy', 'stop', 'restore daily/Test_old.zip', 'start']
-        assert op.result == {'restored': 'daily/Test_old.zip', 'backup_before_restore': 'hourly/Test_1.zip'}
+
+        # The restore did not wait for the "before" backup's upload: it is a backup operation of its own
+        upload = runner.get(op.result['backup_before_restore'])
+        assert upload.kind == 'backup' and upload.triggers == ['before restore'] and upload.state != 'succeeded'
+        runner.steps.upload.release.set()
+        assert (await upload.wait()).state == 'succeeded', upload.error
+        assert runner.steps.upload.seen[0]['worlds/Test/level.dat'] == 'xyzw'
+        assert runner.snapshots.pending_uploads() == []
 
     run(scenario())
 
@@ -507,18 +516,17 @@ def test_urgent_stop_is_refused_during_an_update(stub):
         runner, server = stub()
         release = asyncio.Event()
 
-        async def apply():
+        async def apply(back_up, restore_world):
             await release.wait()
-            return SimpleNamespace(outcome='up_to_date', error=None)
+            return UpdateResult(started_at=datetime.now(), outcome='up_to_date')
         runner.updates = SimpleNamespace(apply=apply)
-        with mock.patch('src.operations.runner.asdict', lambda result: {'outcome': result.outcome}):
-            update = runner.submit('update', 'API')
-            await wait_for(lambda: runner.lanes.world.holder is update)
-            with pytest.raises(OperationRefused, match='update'):
-                runner.submit('stop', 'API', urgent=True)
-            assert not update.task.cancelled()
-            release.set()
-            assert (await update.wait()).state == 'succeeded', update.error
+        update = runner.submit('update', 'API')
+        await wait_for(lambda: runner.lanes.world.holder is update)
+        with pytest.raises(OperationRefused, match='update'):
+            runner.submit('stop', 'API', urgent=True)
+        assert not update.task.cancelled()
+        release.set()
+        assert (await update.wait()).state == 'succeeded', update.error
 
     run(scenario())
 
@@ -549,5 +557,29 @@ def test_stop_server_urgently_stops_a_real_server_cleanly(live):
         assert await server_life.stop_urgently(server, 5) is False
         assert server.status == 'stopped' and not server.running
         assert commands(live.dir) == ['stop']
+
+    run(scenario())
+
+
+def test_an_update_backs_up_locally_rolls_back_from_it_and_uploads_it_after(stub):
+    async def scenario():
+        runner, server = stub()
+        runner.steps.upload.release.clear()
+        runner.steps.restore_snapshot = mock.AsyncMock(side_effect=lambda snapshot, path: server.log.append('put back'))
+
+        async def apply(back_up, restore_world):
+            backup = await back_up()
+            await restore_world()  # the new version did not start
+            return UpdateResult(started_at=datetime.now(), outcome='rolled_back', backup=backup, error='did not start')
+        runner.updates = SimpleNamespace(apply=apply)
+
+        update = await runner.submit('update', 'API').wait()
+        assert update.state == 'failed' and 'rolled_back' in update.error
+        assert server.log == ['copy', 'put back']  # from the local copy: nothing was downloaded
+
+        upload = runner.find('backup')  # the update did not wait for its upload
+        assert upload.triggers == ['before update'] and not upload.done.is_set()
+        runner.steps.upload.release.set()
+        assert (await upload.wait()).state == 'succeeded', upload.error
 
     run(scenario())

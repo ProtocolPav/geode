@@ -53,7 +53,7 @@ def test_apply_queues_an_update_and_a_second_request_joins_it(tmp_path):
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_apply():
+        async def slow_apply(back_up, restore_world):
             started.set()
             await release.wait()
             return UpdateResult(started_at=datetime.now(), outcome='updated')

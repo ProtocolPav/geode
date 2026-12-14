@@ -27,3 +27,5 @@ class Steps:
     render: Callable[..., Any] = unmined.render_snapshot
     # (backup path) -> downloads a backup and puts its files in place
     restore_backup: Callable[..., Any] = server_files.restore_backup
+    # (snapshot, server_dir) -> puts a local snapshot's files in place
+    restore_snapshot: Callable[..., Any] = server_files.restore_snapshot

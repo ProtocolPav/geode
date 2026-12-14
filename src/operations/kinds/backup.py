@@ -41,6 +41,14 @@ async def run(op: Operation, ctx: Ctx) -> dict:
     return {'path': path, 'snapshot': snapshot.created_at.isoformat()}
 
 
+def upload_later(ctx: Ctx, snapshot: Snapshot, trigger: str) -> Operation:
+    """
+    Queue the upload of a snapshot another operation took (an update or restore's "before" backup) without waiting
+    for it. The backup takes over the caller's reference to the snapshot.
+    """
+    return ctx.submit('backup', trigger, snapshot=snapshot)
+
+
 async def take_snapshot(op: Operation, ctx: Ctx, pending_upload: bool = False) -> Snapshot:
     """
     Copy the world and the files a backup includes into a new snapshot, which the caller then holds a reference

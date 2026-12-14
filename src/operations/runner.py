@@ -1,7 +1,6 @@
 import asyncio
 from collections import deque
 from datetime import datetime
-from dataclasses import asdict
 from typing import TYPE_CHECKING
 
 from sanic.log import logger
@@ -9,10 +8,10 @@ from sanic.log import logger
 from src.handlers.relay import RelayHandler
 from src.operations.activity import ActivityTracker
 from src.operations.context import Ctx, Limits
-from src.operations.kinds import RUN, backup
-from src.operations.models import Lanes, Operation, OperationFailed, OperationKind, OperationRefused
+from src.operations.kinds import RUN
+from src.operations.models import Lanes, Operation, OperationKind, OperationRefused
 from src.operations.snapshots import SnapshotStore
-from src.operations.steps import Steps, server_life
+from src.operations.steps import Steps
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
@@ -112,8 +111,7 @@ class OperationRunner:
 
     async def _run(self, op: Operation):
         try:
-            run = RUN.get(op.kind)
-            result = await (run(op, self.ctx()) if run else getattr(self, f'_{op.kind}')(op))
+            result = await RUN[op.kind](op, self.ctx())
             if op.kind == 'backup':
                 self.last_backup = result['path']
             op.result = result or {}
@@ -157,45 +155,3 @@ class OperationRunner:
         for snapshot in self.snapshots.pending_uploads():
             if not any(op.params.get('snapshot') is snapshot for op in self.active):
                 self.submit('backup', 'upload interrupted before', snapshot=self.snapshots.acquire(snapshot))
-
-    # World lane
-
-    async def backup_now(self) -> str:
-        """
-        For an operation that holds the world lane (update, restore): back up right away, skipping the queue, and
-        return the backup's path.
-        """
-        op = self.lanes.world.holder
-        assert op is not None, 'backup_now needs the world lane'
-        snapshot = await backup.take_snapshot(op, self.ctx())
-        try:
-            with self.snapshots.using(snapshot):
-                async with self.lanes.upload.hold(op, 'uploading the backup'):
-                    path = await asyncio.wait_for(self.steps.upload(snapshot), self.limits.upload)
-            self.last_backup = path
-            return path
-        finally:
-            op.step = None
-
-    # Operations
-
-    async def _restore(self, op: Operation) -> dict:
-        path = op.params['path']
-        async with self.lanes.world.hold(op, 'backing up the current world'):
-            before = await self.backup_now()
-            if self.server.running:
-                op.step = 'stopping the server'
-                await server_life.stop(self.server, self.limits.stop)
-            op.step = 'restoring the backup'
-            await self.steps.restore_backup(path)
-            op.step = 'starting the server'
-            await server_life.start(self.server, self.limits.start)
-        return {'restored': path, 'backup_before_restore': before}
-
-    async def _update(self, op: Operation) -> dict:
-        async with self.lanes.world.hold(op, 'updating'):
-            result = await self.updates.apply()
-        details = asdict(result)
-        if result.outcome in ('failed', 'rolled_back'):
-            raise OperationFailed(f'Update {result.outcome}: {result.error}')
-        return details

@@ -4,11 +4,10 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Awaitable, Callable, Literal
 
 from sanic.log import logger, Colors
 
-from src.operations.steps import server_files
 from src.operations.steps.server_files import copy_tree, replace
 
 if TYPE_CHECKING:
@@ -46,6 +45,9 @@ class UpdateManager:
     (runtime.rollback_files, if any), install the new versions, start. If the server does not reach "started", or a
     strict extension does not load, reinstall the previous versions, restore the snapshot and the world backup (a
     world opened by a newer BDS may not load on an older one), and start again.
+
+    Runs as the update operation (src.operations.kinds.update), which holds the world lane and gives apply() the
+    backup: a local snapshot taken the way every backup is, put back from disk on rollback.
     """
 
     def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, start_timeout: float = START_TIMEOUT,
@@ -100,9 +102,12 @@ class UpdateManager:
             'last_result': self.last_result,
         }
 
-    async def apply(self) -> UpdateResult:
+    async def apply(self, back_up: Callable[[], Awaitable[str]], restore_world: Callable[[], Awaitable[None]]) -> UpdateResult:
         """
         Apply the available update, if any. Raises UpdateInProgress if one is already running.
+
+        back_up() backs up the world (the server may be running) and returns a description of the backup;
+        restore_world() puts that backup's files back while the server is stopped.
         """
         if self.lock.locked():
             raise UpdateInProgress('An update is already in progress')
@@ -114,7 +119,7 @@ class UpdateManager:
             try:
                 target = await self.available_update()
                 if target:
-                    await self._update(result, target)
+                    await self._update(result, target, back_up, restore_world)
                 else:
                     result.outcome = 'up_to_date'
             except Exception as e:
@@ -127,14 +132,14 @@ class UpdateManager:
 
             return result
 
-    async def _update(self, result: UpdateResult, target: dict[str, str]):
+    async def _update(self, result: UpdateResult, target: dict[str, str], back_up, restore_world):
         previous = await self.installed_versions()
         result.previous = previous
         result.target = target
         logger.info(f'{Colors.BOLD}Updating {self._describe(previous, target)}{Colors.END}')
 
         # Nothing has changed until the backup and snapshot exist; a failure here aborts the update.
-        result.backup = await self._backup()
+        result.backup = await back_up()
         if self.server.running:
             await self._stop()
         if self.runtime.rollback_files:
@@ -153,13 +158,14 @@ class UpdateManager:
         except Exception as e:
             result.error = str(e)
             logger.error(f'Update failed ({e}). Rolling back...')
-            await self._rollback(result, previous, target)
+            await self._rollback(result, previous, target, restore_world)
             return
 
         result.outcome = 'updated'
         logger.info(f'{Colors.GREEN}Update complete{Colors.END}')
 
-    async def _rollback(self, result: UpdateResult, previous: dict[str, str | None], target: dict[str, str]):
+    async def _rollback(self, result: UpdateResult, previous: dict[str, str | None], target: dict[str, str],
+                        restore_world):
         try:
             if self.server.running:
                 await self.server.kill()
@@ -172,7 +178,7 @@ class UpdateManager:
             await self.extensions.install_versions(extension_previous, best_effort=True)
             if self.runtime.rollback_files:
                 await asyncio.to_thread(self._restore_snapshot)
-            await server_files.restore_backup(result.backup)
+            await restore_world()
 
             await self.server.start()
             if not await self._wait_started():
@@ -205,13 +211,6 @@ class UpdateManager:
             logger.warning(f'Extension {name} did not load: {"; ".join(found)}')
         if strict:
             raise UpdateFailed(f'Strict extension(s) {", ".join(strict)} did not load')
-
-    async def _backup(self) -> str:
-        """
-        A full backup: through save hold while the server runs, straight from disk while it is stopped. Taken by the
-        operation runner, whose world lane the update holds, so it does not wait in the queue.
-        """
-        return await self.geode.operations.backup_now()
 
     async def _stop(self):
         await self.server.stop()

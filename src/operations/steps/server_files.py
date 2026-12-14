@@ -1,0 +1,110 @@
+"""
+Putting files into the server folder: restoring a backup (downloaded from the backup storage, or a local snapshot)
+and the update's copy of the server files. Mount points are never written to or emptied: a pack bind-mounted into
+behavior_packs/ (as Amethyst often is) belongs to the host.
+"""
+import asyncio
+import os
+import shutil
+import tempfile
+import zipfile
+from pathlib import Path
+
+from sanic.log import logger
+
+from src.cloud_services.base import get_cloud_service
+from src.handlers.config import ConfigHandler
+from src.operations.snapshots import META_FILES, Snapshot
+
+SERVER_PATH = Path('../server/')
+BACKUP_PATH = Path('../server/backups/')
+
+
+def is_mount(path: Path) -> bool:
+    """
+    Whether path is a mount point. os.path.ismount compares device IDs, which misses a bind mount from the same
+    filesystem (a named volume and a host folder on one Linux disk), so the kernel's mount table is checked too.
+    """
+    if os.path.ismount(path):
+        return True
+    try:
+        mountinfo = Path('/proc/self/mountinfo').read_text()
+    except OSError:
+        return False
+    # Field 5 is the mount point, with spaces and other special characters octal-escaped
+    mount_points = {line.split()[4].encode().decode('unicode_escape') for line in mountinfo.splitlines() if line}
+    return os.path.realpath(path) in mount_points
+
+
+def copy_tree(source: Path, target: Path) -> int:
+    """Copy a folder, skipping mount points inside it. Returns the number of files copied."""
+    target.mkdir(parents=True, exist_ok=True)
+    files = 0
+    for item in source.iterdir():
+        if item.is_symlink():
+            (target / item.name).symlink_to(os.readlink(item))
+            files += 1
+        elif item.is_dir():
+            if not is_mount(item):
+                files += copy_tree(item, target / item.name)
+        else:
+            shutil.copy2(item, target / item.name)
+            files += 1
+    return files
+
+
+def remove_tree(path: Path) -> None:
+    """Delete a folder's contents but never descend into a mount point, and keep any folder that holds one."""
+    for item in path.iterdir():
+        if item.is_symlink() or not item.is_dir():
+            item.unlink()
+        elif not is_mount(item):
+            remove_tree(item)
+    try:
+        path.rmdir()
+    except OSError:
+        pass  # holds a mount point
+
+
+def replace(source: Path, target: Path) -> None:
+    """Replace target (a file or a folder) with source, keeping mount points inside target."""
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        remove_tree(target)
+
+    if source.is_dir():
+        copy_tree(source, target)
+    elif source.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+
+
+def put_in_place(source: Path, server_path: Path = SERVER_PATH, skip: tuple[str, ...] = ()) -> None:
+    """Replace each top-level file and folder of the server with the one in source (a backup's content)."""
+    for item in source.iterdir():
+        if item.name in skip:
+            continue
+        logger.debug(f'Restoring {item.name}')
+        replace(item, server_path / item.name)
+
+
+def _download_and_put_in_place(backup_name: str, server_path: Path, backup_path: Path):
+    config = ConfigHandler()
+    backup_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=backup_path) as temp_dir:
+        temp = Path(temp_dir)
+        get_cloud_service().download_backup(config['backup']['bucket_name'], temp / 'download.zip', backup_name)
+        with zipfile.ZipFile(temp / 'download.zip', 'r') as zip_file:
+            zip_file.extractall(temp / 'restoration')
+        put_in_place(temp / 'restoration', server_path)
+
+
+async def restore_backup(backup_name: str, server_path: Path = SERVER_PATH, backup_path: Path = BACKUP_PATH):
+    """Download a backup from the backup storage and put its files in place. The server must be stopped."""
+    await asyncio.to_thread(_download_and_put_in_place, backup_name, server_path, backup_path)
+
+
+async def restore_snapshot(snapshot: Snapshot, server_path: Path = SERVER_PATH):
+    """Put a local snapshot's files in place, as restoring its backup would. The server must be stopped."""
+    await asyncio.to_thread(put_in_place, snapshot.path, server_path, META_FILES)

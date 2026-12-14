@@ -133,10 +133,9 @@ def setup(tmp_path, relay):
         backup.server = server
         return manager, runtime, server
 
-    restoration = mock.MagicMock()
-    restoration.return_value.restore_backup = mock.AsyncMock()
+    restoration = mock.AsyncMock()
 
-    with mock.patch('src.updates.RestorationHandler', restoration):
+    with mock.patch('src.updates.server_files.restore_backup', restoration):
         yield SimpleNamespace(make=make_and_track, backup=backup, restoration=restoration, dir=server_dir)
 
 
@@ -180,7 +179,7 @@ def test_failed_start_rolls_back(setup):
             assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
             assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
             assert (setup.dir / 'behavior_packs' / 'vanilla.json').read_text() == '1.0'
-            setup.restoration.assert_called_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with(result.backup)
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -197,7 +196,7 @@ def test_runtime_without_snapshot_rolls_back_by_reinstalling(setup, tmp_path):
             assert not (tmp_path / 'snapshot').exists()
             assert runtime.installs == [{'endstone': 'broken'}, {'endstone': '1.0'}]
             assert (setup.dir / 'bedrock_server').read_text() == 'binary 1.0'
-            setup.restoration.assert_called_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with(result.backup)
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -258,7 +257,7 @@ def test_snapshot_and_restore_never_touch_a_mounted_pack(setup, tmp_path):
     (mounted / 'manifest.json').write_text('host file')
     ismount = lambda p: os.fspath(p) == os.fspath(mounted)
 
-    with mock.patch('src.updates.is_mount', side_effect=ismount):
+    with mock.patch('src.operations.steps.server_files.is_mount', side_effect=ismount):
         manager._snapshot()
         assert not (tmp_path / 'snapshot' / 'behavior_packs' / 'amethyst').exists()
         assert (tmp_path / 'snapshot' / 'behavior_packs' / 'vanilla.json').exists()
@@ -271,11 +270,11 @@ def test_snapshot_and_restore_never_touch_a_mounted_pack(setup, tmp_path):
 
 
 def test_is_mount_reads_the_kernel_mount_table(tmp_path):
-    from src.updates import is_mount
+    from src.operations.steps.server_files import is_mount
     bind = tmp_path / 'with space'
     bind.mkdir()
     table = f'36 35 98:0 /pack {str(bind).replace(" ", chr(92) + "040")} rw - ext4 /dev/sda1 rw\n'
-    with mock.patch('src.updates.Path.read_text', return_value=table):
+    with mock.patch('src.operations.steps.server_files.Path.read_text', return_value=table):
         assert is_mount(bind)  # same filesystem, so os.path.ismount alone would miss it
         assert not is_mount(tmp_path)
 
@@ -323,7 +322,7 @@ def test_strict_extension_that_does_not_load_rolls_back(setup):
             assert 'amethyst did not load' in result.error
             assert result.warnings == ['amethyst: not in the pack stack']
             assert extensions.installs == [{'amethyst': '2'}, {'amethyst': '1'}]
-            setup.restoration.assert_called_once_with(result.backup)
+            setup.restoration.assert_awaited_once_with(result.backup)
             assert server.status == 'started'
         finally:
             await finish(server)
@@ -344,3 +343,30 @@ def test_extension_that_does_not_load_is_reported(setup):
             await finish(server)
 
     asyncio.run(scenario())
+
+
+def test_restoring_keeps_a_mounted_pack_and_skips_snapshot_markers(tmp_path):
+    from src.operations.snapshots import SnapshotStore
+    from src.operations.steps import server_files
+
+    server = tmp_path / 'server'
+    packs = server / 'worlds' / 'Test' / 'behavior_packs'
+    mounted = packs / 'amethyst'
+    mounted.mkdir(parents=True)
+    (mounted / 'manifest.json').write_text('host file')
+    (packs / 'old.json').write_text('old')
+    (server / 'worlds' / 'Test' / 'level.dat').write_text('new world')
+
+    store = SnapshotStore(tmp_path / 'snapshots')
+    with store.new('Test', pending_upload=True) as snapshot:
+        (snapshot.path / 'worlds' / 'Test').mkdir(parents=True)
+        (snapshot.path / 'worlds' / 'Test' / 'level.dat').write_text('old world')
+
+    ismount = lambda p: os.fspath(p) == os.fspath(mounted)
+    with mock.patch('src.operations.steps.server_files.is_mount', side_effect=ismount):
+        asyncio.run(server_files.restore_snapshot(snapshot, server))
+
+    assert (server / 'worlds' / 'Test' / 'level.dat').read_text() == 'old world'
+    assert (mounted / 'manifest.json').read_text() == 'host file'
+    assert not (packs / 'old.json').exists()
+    assert not (server / 'snapshot.json').exists() and not (server / 'pending-upload').exists()

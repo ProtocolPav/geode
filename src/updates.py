@@ -1,5 +1,4 @@
 import asyncio
-import os
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -9,7 +8,8 @@ from typing import TYPE_CHECKING, Literal
 
 from sanic.log import logger, Colors
 
-from src.operations.steps.restore_files import RestorationHandler
+from src.operations.steps import server_files
+from src.operations.steps.server_files import copy_tree, replace
 
 if TYPE_CHECKING:
     from src.geode import Geode
@@ -37,55 +37,6 @@ class UpdateResult:
     error: str | None = None
     warnings: list[str] = field(default_factory=list)  # Extensions that did not load, without strict
     finished_at: datetime | None = None
-
-
-def is_mount(path: Path) -> bool:
-    """
-    Whether path is a mount point. os.path.ismount compares device IDs, which misses a bind mount from the same
-    filesystem (a named volume and a host folder on one Linux disk), so the kernel's mount table is checked too.
-    """
-    if os.path.ismount(path):
-        return True
-    try:
-        mountinfo = Path('/proc/self/mountinfo').read_text()
-    except OSError:
-        return False
-    # Field 5 is the mount point, with spaces and other special characters octal-escaped
-    mount_points = {line.split()[4].encode().decode('unicode_escape') for line in mountinfo.splitlines() if line}
-    return os.path.realpath(path) in mount_points
-
-
-def copy_tree(source: Path, target: Path) -> int:
-    """
-    Copy a folder, skipping mount points inside it: a pack bind-mounted into behavior_packs/ (as Amethyst often is)
-    belongs to the host, is not the runtime's to snapshot, and must not be written to on restore.
-    """
-    target.mkdir(parents=True, exist_ok=True)
-    files = 0
-    for item in source.iterdir():
-        if item.is_symlink():
-            (target / item.name).symlink_to(os.readlink(item))
-            files += 1
-        elif item.is_dir():
-            if not is_mount(item):
-                files += copy_tree(item, target / item.name)
-        else:
-            shutil.copy2(item, target / item.name)
-            files += 1
-    return files
-
-
-def remove_tree(path: Path) -> None:
-    """Delete a folder's contents but never descend into a mount point, and keep any folder that holds one."""
-    for item in path.iterdir():
-        if item.is_symlink() or not item.is_dir():
-            item.unlink()
-        elif not is_mount(item):
-            remove_tree(item)
-    try:
-        path.rmdir()
-    except OSError:
-        pass  # holds a mount point
 
 
 class UpdateManager:
@@ -221,7 +172,7 @@ class UpdateManager:
             await self.extensions.install_versions(extension_previous, best_effort=True)
             if self.runtime.rollback_files:
                 await asyncio.to_thread(self._restore_snapshot)
-            await RestorationHandler(result.backup).restore_backup()
+            await server_files.restore_backup(result.backup)
 
             await self.server.start()
             if not await self._wait_started():
@@ -305,18 +256,7 @@ class UpdateManager:
 
     def _restore_snapshot(self):
         for name in self.runtime.rollback_files:
-            source = self.snapshot_dir / name
-            target = self.runtime.server_dir / name
-
-            if target.is_dir():
-                remove_tree(target)
-            elif target.exists():
-                target.unlink()
-
-            if source.is_dir():
-                copy_tree(source, target)
-            elif source.exists():
-                shutil.copy2(source, target)
+            replace(self.snapshot_dir / name, self.runtime.server_dir / name)
 
     @staticmethod
     def _describe(previous: dict, target: dict) -> str:

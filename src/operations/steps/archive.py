@@ -52,5 +52,5 @@ def _zip_and_upload(snapshot: Snapshot, backup_path: Path) -> str:
 
 
 async def upload_snapshot(snapshot: Snapshot, backup_path: Path = BACKUP_PATH) -> str:
-    """Zip a snapshot, upload it and return its path, as RestorationHandler takes it."""
+    """Zip a snapshot, upload it and return its path, as server_files.restore_backup takes it."""
     return await asyncio.to_thread(_zip_and_upload, snapshot, backup_path)

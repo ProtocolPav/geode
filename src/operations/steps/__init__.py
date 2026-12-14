@@ -7,8 +7,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from src.operations.steps import archive, save_hold, unmined, world_files
-from src.operations.steps.restore_files import RestorationHandler
+from src.operations.steps import archive, save_hold, server_files, unmined, world_files
 
 
 @dataclass
@@ -27,4 +26,4 @@ class Steps:
     # (snapshot) -> {'completed': [...], 'failed': [...]}
     render: Callable[..., Any] = unmined.render_snapshot
     # (backup path) -> downloads a backup and puts its files in place
-    restore_backup: Callable[..., Any] = lambda path: RestorationHandler(path).restore_backup()
+    restore_backup: Callable[..., Any] = server_files.restore_backup

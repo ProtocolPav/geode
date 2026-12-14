@@ -45,6 +45,10 @@ class ActivityTracker:
                 logger.error(f'Activity check failed: {e}')
             await asyncio.sleep(self.poll_interval)
 
+    def world_changed(self):
+        """The world was changed without anyone playing (a restore or update): older snapshots are out of date."""
+        self.last_active = self.clock()
+
     def changed_since(self, moment: datetime) -> bool:
         """Whether anyone may have played since moment."""
         return self.last_active >= moment

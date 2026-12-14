@@ -3,7 +3,8 @@ A restore, from start to finish, all on the world lane:
 
     1. back up the current world into a local snapshot (as a backup's first step)
     2. stop the server
-    3. download the chosen backup and put its files in place (steps.server_files)
+    3. download the chosen backup and put its files in place (steps.server_files); older snapshots are now out of
+       date, so the next map render takes a new one
     4. start the server
     5. queue the upload of the "before" backup (step 1) as a normal backup, without waiting for it
 
@@ -27,7 +28,10 @@ async def run(op: Operation, ctx: Ctx) -> dict:
                 op.step = 'stopping the server'
                 await server_life.stop(ctx.server, ctx.limits.stop)
             op.step = 'restoring the backup'
-            await ctx.steps.restore_backup(path)
+            try:
+                await ctx.steps.restore_backup(path)
+            finally:
+                ctx.activity.world_changed()  # The latest snapshot is the world before the restore
             op.step = 'starting the server'
             await server_life.start(ctx.server, ctx.limits.start)
     except asyncio.CancelledError:

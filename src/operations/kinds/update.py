@@ -31,7 +31,11 @@ async def run(op: Operation, ctx: Ctx) -> dict:
 
     try:
         async with ctx.lanes.world.hold(op, 'updating'):
-            result = await ctx.updates.apply(back_up, restore_world)
+            try:
+                result = await ctx.updates.apply(back_up, restore_world)
+            finally:
+                if before:
+                    ctx.activity.world_changed()  # A new BDS may convert the world; a rollback puts it back
     except asyncio.CancelledError:
         if before:
             before.uploading = False

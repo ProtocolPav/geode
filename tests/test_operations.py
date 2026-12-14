@@ -279,6 +279,9 @@ class Activity:
     def changed_since(self, moment):
         return self.changed
 
+    def world_changed(self):
+        self.changed = True
+
     def describe(self):
         return {}
 
@@ -728,5 +731,16 @@ def test_a_failed_restore_still_uploads_its_before_backup(stub, alerts):
         upload = next(op for op in [*runner.active, *runner.history] if op.triggers == ['before restore'])
         assert (await upload.wait()).state == 'succeeded', upload.error
         assert all(s.refs == 0 for s in runner.snapshots.snapshots)
+
+    run(scenario())
+
+
+def test_a_render_after_a_restore_takes_a_new_snapshot(stub):
+    async def scenario():
+        runner, server = stub(changed=False)  # nobody plays
+        assert (await runner.submit('restore', 'API', path='daily/Test_old.zip').wait()).state == 'succeeded'
+        assert runner.copies == 1  # the "before" backup: the world as it was before the restore
+        assert (await runner.submit('map_render', 'schedule').wait()).state == 'succeeded'
+        assert runner.copies == 2  # not the pre-restore snapshot
 
     run(scenario())

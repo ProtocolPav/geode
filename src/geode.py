@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from src.handlers.loop import LoopHandler
 from src.models.messages import DiscordMessage, Message
 from src.operations.runner import OperationRunner
+from src.operations.steps import server_life
 from src.server import BedrockServer
 from src.updates import UpdateManager
 from src.handlers.config import ConfigHandler
@@ -73,7 +74,7 @@ class Geode:
         """
         await self.operations.cancel_all()
         await self.server.announce_preemption()
-        if await self.operations.stop_server_urgently(self.operations.limits.preempt_stop):
+        if await server_life.stop_urgently(self.server, self.operations.limits.preempt_stop):
             logger.warning('The server did not stop in time for the preemption and was killed')
 
     async def update_if_empty_loop(self):

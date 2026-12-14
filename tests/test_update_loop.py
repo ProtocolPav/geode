@@ -127,10 +127,10 @@ def test_preemption_cancels_announces_then_stops(geode):
     geode.operations.cancel_all = mock.AsyncMock(side_effect=lambda: order.append('cancel'))
     geode.server.announce_preemption = mock.AsyncMock(side_effect=lambda: order.append('announce'))
 
-    async def stop(timeout):
+    async def stop(server, timeout):
         order.append(f'stop {timeout}s')
         return True  # had to kill
-    geode.operations.stop_server_urgently = stop
 
-    run(geode.preempt())
+    with mock.patch('src.geode.server_life.stop_urgently', stop):
+        run(geode.preempt())
     assert order == ['cancel', 'announce', 'stop 15s']

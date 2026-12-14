@@ -12,7 +12,7 @@ from src.operations.context import Ctx, Limits
 from src.operations.kinds import RUN, backup
 from src.operations.models import Lanes, Operation, OperationFailed, OperationKind, OperationRefused
 from src.operations.snapshots import SnapshotStore
-from src.operations.steps import Steps
+from src.operations.steps import Steps, server_life
 
 if TYPE_CHECKING:
     from src.server import BedrockServer
@@ -179,38 +179,17 @@ class OperationRunner:
 
     # Operations
 
-    async def _start(self, op: Operation) -> dict:
-        async with self.lanes.world.hold(op, 'starting the server'):
-            await self._start_server()
-        return {}
-
-    async def _stop(self, op: Operation) -> dict:
-        async with self.lanes.world.hold(op, 'stopping the server'):
-            if op.params.get('urgent'):
-                if not self.server.running:
-                    raise OperationFailed('The server is not running')
-                return {'killed': await self.stop_server_urgently(self.limits.urgent_stop)}
-            await self._stop_server()
-        return {}
-
-    async def _restart(self, op: Operation) -> dict:
-        async with self.lanes.world.hold(op, 'stopping the server'):
-            await self._stop_server()
-            op.step = 'starting the server'
-            await self._start_server()
-        return {}
-
     async def _restore(self, op: Operation) -> dict:
         path = op.params['path']
         async with self.lanes.world.hold(op, 'backing up the current world'):
             before = await self.backup_now()
             if self.server.running:
                 op.step = 'stopping the server'
-                await self._stop_server()
+                await server_life.stop(self.server, self.limits.stop)
             op.step = 'restoring the backup'
             await self.steps.restore_backup(path)
             op.step = 'starting the server'
-            await self._start_server()
+            await server_life.start(self.server, self.limits.start)
         return {'restored': path, 'backup_before_restore': before}
 
     async def _update(self, op: Operation) -> dict:
@@ -220,58 +199,3 @@ class OperationRunner:
         if result.outcome in ('failed', 'rolled_back'):
             raise OperationFailed(f'Update {result.outcome}: {result.error}')
         return details
-
-    # Server lifecycle
-
-    async def _start_server(self):
-        if self.server.running and self.server.status == 'started':
-            return
-        await self.server.start()
-        await self._wait_for(lambda: self.server.status == 'started', self.limits.start,
-                             'The server did not start', fail_if=lambda: not self.server.running)
-
-    async def _stop_server(self):
-        await self.server.stop()
-        await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', self.limits.stop,
-                             'The server did not stop')
-
-    async def stop_server_urgently(self, timeout: float) -> bool:
-        """
-        Stop the server now: ask it to stop, and kill it if it has not exited within `timeout` seconds. A server that
-        is still starting is killed at once (nobody has played on it yet). Returns whether it was killed. For urgent
-        stops and preemption, which do not wait in the queue.
-        """
-        if not self.server.running:
-            return False
-        if self.server.status == 'started':
-            try:
-                await self.server.stop()
-            except Exception as e:
-                logger.warning(f'Could not ask the server to stop: {e}')
-            try:
-                await self._wait_for(lambda: not self.server.running and self.server.status == 'stopped', timeout,
-                                     'The server did not stop')
-                return False
-            except OperationFailed as e:
-                logger.warning(f'{e}. Killing it')
-        elif self.server.status == 'stopping':
-            try:
-                await self._wait_for(lambda: not self.server.running, timeout, 'The server did not stop')
-                return False
-            except OperationFailed as e:
-                logger.warning(f'{e}. Killing it')
-        if not self.server.running:  # Exited just now
-            return False
-        await self.server.kill()
-        return True
-
-    @staticmethod
-    async def _wait_for(condition, timeout: float, message: str, fail_if=None):
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while not condition():
-            if fail_if and fail_if():
-                raise OperationFailed(f'{message}: its process exited')
-            if loop.time() > deadline:
-                raise OperationFailed(f'{message} within {timeout:.0f}s')
-            await asyncio.sleep(0.1)

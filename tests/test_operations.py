@@ -14,7 +14,7 @@ from src.operations.context import Limits
 from src.operations.models import Operation, OperationRefused
 from src.operations.runner import OperationRunner
 from src.operations.snapshots import SnapshotStore
-from src.operations.steps import Steps
+from src.operations.steps import Steps, server_life
 from src.server import BedrockServer
 from tests.test_lifecycle import FakeRuntime, wait_for
 
@@ -546,7 +546,7 @@ def test_stop_route_takes_urgent_and_answers_409_when_refused():
 def test_stop_server_urgently_stops_a_real_server_cleanly(live):
     async def scenario():
         runner, server = await live.make()
-        assert await runner.stop_server_urgently(5) is False
+        assert await server_life.stop_urgently(server, 5) is False
         assert server.status == 'stopped' and not server.running
         assert commands(live.dir) == ['stop']
 

@@ -3,10 +3,10 @@ Putting files into the server folder: restoring a backup (downloaded from the ba
 and the update's copy of the server files. Mount points are never written to or emptied: a pack bind-mounted into
 behavior_packs/ (as Amethyst often is) belongs to the host.
 """
-import asyncio
 import os
 import shutil
 import tempfile
+import threading
 import zipfile
 from pathlib import Path
 
@@ -15,6 +15,7 @@ from sanic.log import logger
 from src.cloud_services.base import get_cloud_service
 from src.handlers.config import ConfigHandler
 from src.operations.snapshots import META_FILES, Snapshot
+from src.operations.steps.threads import check, run_stoppable, run_to_end
 
 SERVER_PATH = Path('../server/')
 BACKUP_PATH = Path('../server/backups/')
@@ -89,22 +90,29 @@ def put_in_place(source: Path, server_path: Path = SERVER_PATH, skip: tuple[str,
         replace(item, server_path / item.name)
 
 
-def _download_and_put_in_place(backup_name: str, server_path: Path, backup_path: Path):
+def _download(backup_name: str, dst: Path, stop: threading.Event | None = None):
+    """Download a backup and unzip it into dst/restoration."""
     config = ConfigHandler()
-    backup_path.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=backup_path) as temp_dir:
-        temp = Path(temp_dir)
-        get_cloud_service().download_backup(config['backup']['bucket_name'], temp / 'download.zip', backup_name)
-        with zipfile.ZipFile(temp / 'download.zip', 'r') as zip_file:
-            zip_file.extractall(temp / 'restoration')
-        put_in_place(temp / 'restoration', server_path)
+    get_cloud_service().download_backup(config['backup']['bucket_name'], dst / 'download.zip', backup_name)
+    with zipfile.ZipFile(dst / 'download.zip', 'r') as zip_file:
+        for member in zip_file.infolist():
+            check(stop, 'unzipping the backup')
+            zip_file.extract(member, dst / 'restoration')
 
 
 async def restore_backup(backup_name: str, server_path: Path = SERVER_PATH, backup_path: Path = BACKUP_PATH):
-    """Download a backup from the backup storage and put its files in place. The server must be stopped."""
-    await asyncio.to_thread(_download_and_put_in_place, backup_name, server_path, backup_path)
+    """
+    Download a backup from the backup storage and put its files in place. The server must be stopped.
+    Cancelled while downloading, nothing has changed yet and it stops; once files are being put in place, it
+    finishes first, so a cancellation never leaves half a backup in place.
+    """
+    backup_path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=backup_path) as temp_dir:
+        temp = Path(temp_dir)
+        await run_stoppable(_download, backup_name, temp)
+        await run_to_end(put_in_place, temp / 'restoration', server_path)
 
 
 async def restore_snapshot(snapshot: Snapshot, server_path: Path = SERVER_PATH):
     """Put a local snapshot's files in place, as restoring its backup would. The server must be stopped."""
-    await asyncio.to_thread(put_in_place, snapshot.path, server_path, META_FILES)
+    await run_to_end(put_in_place, snapshot.path, server_path, META_FILES)

@@ -11,13 +11,13 @@ from jproperties import Properties
 
 from src.handlers.config import ConfigHandler
 from src.operations.models import OperationFailed
+from src.operations.steps.threads import Stopped, run_stoppable
 
 SERVER_PATH = Path('../server/')
 COPY_CHUNK = 1024 * 1024  # bytes copied between checks of the stop flag
 
 
-class CopyStopped(Exception):
-    """A world copy was stopped through its stop flag (time limit or cancellation)."""
+CopyStopped = Stopped  # A world copy was stopped through its stop flag (time limit or cancellation)
 
 
 def level_name(server_path: Path = SERVER_PATH) -> str:
@@ -101,16 +101,7 @@ async def copy_files(file_list: tuple, dst: Path, server_path: Path, timeout: fl
     Copy world files in a thread, within a time limit. On the time limit or a cancellation the thread is told to stop
     and awaited, so the copy never keeps running behind an operation that has ended.
     """
-    stop = threading.Event()
-    copy = asyncio.ensure_future(asyncio.to_thread(copy_world, file_list, dst, server_path, stop))
     try:
-        await asyncio.wait_for(asyncio.shield(copy), timeout)
-    except BaseException as e:
-        stop.set()
-        try:
-            await copy
-        except BaseException:
-            pass
-        if isinstance(e, asyncio.TimeoutError):
-            raise OperationFailed(f'Copying the world took longer than {timeout:.0f}s') from None
-        raise
+        await asyncio.wait_for(run_stoppable(copy_world, file_list, dst, server_path), timeout)
+    except asyncio.TimeoutError:
+        raise OperationFailed(f'Copying the world took longer than {timeout:.0f}s') from None

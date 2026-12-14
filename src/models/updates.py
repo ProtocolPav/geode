@@ -15,6 +15,7 @@ class UpdateResultModel(BaseModel):
     target: dict[str, str]
     backup: str | None
     error: str | None
+    warnings: list[str] = []
 
 
 @openapi.component()

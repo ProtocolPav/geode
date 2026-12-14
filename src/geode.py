@@ -70,7 +70,7 @@ class Geode:
         """
         if self.config.get('updates', {}).get('auto_update_on_start', True):
             try:
-                if await self.server.runtime.available_update():
+                if await self.updates.available_update():
                     await self.updates.apply()
             except Exception as e:
                 logger.error(f'Could not check for or apply updates on start: {e}')
@@ -103,7 +103,7 @@ class Geode:
         if now - self.empty_since < EMPTY_UPDATE_AFTER:
             return
 
-        update = await self.server.runtime.available_update()
+        update = await self.updates.available_update()
         if update and not self.updates.in_progress:
             logger.info(f'Server has been empty since {self.empty_since:%H:%M}. Updating {Colors.YELLOW}{update}{Colors.END}')
             self.empty_since = None

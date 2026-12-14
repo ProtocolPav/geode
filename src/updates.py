@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 START_TIMEOUT = 15 * 60  # seconds an updated server gets to reach "started" (Endstone may download BDS first)
 SNAPSHOT_DIR = Path('../server/backups/update-rollback/')  # On the server volume, so it survives a crash mid-update
+LOAD_CHECK_DELAY = 30  # seconds after "started" before checking extensions loaded (plugins are enabled just after it)
 
 
 class UpdateInProgress(Exception):
@@ -36,6 +37,7 @@ class UpdateResult:
     target: dict[str, str] = field(default_factory=dict)
     backup: str | None = None
     error: str | None = None
+    warnings: list[str] = field(default_factory=list)  # Extensions that did not load, without strict
     finished_at: datetime | None = None
 
 
@@ -90,16 +92,19 @@ def remove_tree(path: Path) -> None:
 
 class UpdateManager:
     """
-    Applies server updates, the same way on every runtime: back up the world, snapshot the files the install
-    overwrites (runtime.rollback_files, if any), install the new versions, start. If the server does not reach
-    "started", reinstall the previous versions, restore the snapshot and the world backup (a world opened by a
-    newer BDS may not load on an older one), and start again.
+    Applies updates to the version set (the runtime's components, e.g. minecraft or endstone, and the extensions by
+    name), the same way on every runtime: back up the world, snapshot the files the install overwrites
+    (runtime.rollback_files, if any), install the new versions, start. If the server does not reach "started", or a
+    strict extension does not load, reinstall the previous versions, restore the snapshot and the world backup (a
+    world opened by a newer BDS may not load on an older one), and start again.
     """
 
-    def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, start_timeout: float = START_TIMEOUT):
+    def __init__(self, geode: 'Geode', snapshot_dir: Path = SNAPSHOT_DIR, start_timeout: float = START_TIMEOUT,
+                 load_check_delay: float = LOAD_CHECK_DELAY):
         self.geode = geode
         self.snapshot_dir = snapshot_dir
         self.start_timeout = start_timeout
+        self.load_check_delay = load_check_delay
         self.lock = asyncio.Lock()
         self.last_result: UpdateResult | None = None
 
@@ -112,15 +117,36 @@ class UpdateManager:
         return self.geode.server.runtime
 
     @property
+    def extensions(self):
+        return self.geode.server.extensions
+
+    def _is_extension(self, key: str) -> bool:
+        return any(e.name == key for e in self.extensions.settings)
+
+    def _split(self, versions: dict) -> tuple[dict, dict]:
+        runtime = {k: v for k, v in versions.items() if not self._is_extension(k)}
+        return runtime, {k: v for k, v in versions.items() if self._is_extension(k)}
+
+    async def installed_versions(self) -> dict[str, str | None]:
+        return {**await self.runtime.installed_versions(), **await self.extensions.installed_versions()}
+
+    def pinned_versions(self) -> dict[str, str]:
+        return {**self.runtime.pinned_versions(), **self.extensions.pinned_versions()}
+
+    async def available_update(self) -> dict[str, str] | None:
+        update = {**(await self.runtime.available_update() or {}), **(await self.extensions.available_update() or {})}
+        return update or None
+
+    @property
     def in_progress(self) -> bool:
         return self.lock.locked()
 
     async def status(self) -> dict:
         return {
             'runtime': self.runtime.name,
-            'installed': await self.runtime.installed_versions(),
-            'available': await self.runtime.available_update(),
-            'pinned': self.runtime.pinned_versions(),
+            'installed': await self.installed_versions(),
+            'available': await self.available_update(),
+            'pinned': self.pinned_versions(),
             'in_progress': self.in_progress,
             'last_result': self.last_result,
         }
@@ -137,7 +163,7 @@ class UpdateManager:
             self.last_result = result
 
             try:
-                target = await self.runtime.available_update()
+                target = await self.available_update()
                 if target:
                     await self._update(result, target)
                 else:
@@ -153,7 +179,7 @@ class UpdateManager:
             return result
 
     async def _update(self, result: UpdateResult, target: dict[str, str]):
-        previous = await self.runtime.installed_versions()
+        previous = await self.installed_versions()
         result.previous = previous
         result.target = target
         logger.info(f'{Colors.BOLD}Updating {self._describe(previous, target)}{Colors.END}')
@@ -166,10 +192,15 @@ class UpdateManager:
             await asyncio.to_thread(self._snapshot)
 
         try:
-            await self.runtime.install_versions(target)
+            runtime_target, extension_target = self._split(target)
+            if runtime_target:
+                await self.runtime.install_versions(runtime_target)
+            # Also with no extension changes: on Endstone this checks the plugins still fit the new version
+            await self.extensions.install_versions(extension_target)
             await self.server.start()
             if not await self._wait_started():
                 raise UpdateFailed('The server did not start after the update')
+            await self._check_extensions(result)
         except Exception as e:
             result.error = str(e)
             logger.error(f'Update failed ({e}). Rolling back...')
@@ -185,7 +216,11 @@ class UpdateManager:
                 await self.server.kill()
             await self._wait_stopped()
 
-            await self.runtime.install_versions({component: previous[component] for component in target})
+            runtime_previous, extension_previous = self._split({key: previous.get(key) for key in target})
+            if runtime_previous:
+                await self.runtime.install_versions(runtime_previous)
+            # Best effort: the world backup below brings back the addons and their pack lists anyway
+            await self.extensions.install_versions(extension_previous, best_effort=True)
             if self.runtime.rollback_files:
                 await asyncio.to_thread(self._restore_snapshot)
             await RestorationHandler(result.backup).restore_backup()
@@ -201,6 +236,26 @@ class UpdateManager:
 
         result.outcome = 'rolled_back'
         logger.info(f'{Colors.YELLOW}Rolled back to the previous versions{Colors.END}')
+
+    async def _check_extensions(self, result: UpdateResult):
+        """
+        After the start: did every active extension load? A strict one that did not fails the update (and rolls it
+        back); the others are reported in the result.
+        """
+        if not self.extensions.active():
+            return
+        while self.server.started_at is None or time.monotonic() - self.server.started_at < self.load_check_delay:
+            if not self.server.running:
+                raise UpdateFailed('The server stopped while extensions were loading')
+            await asyncio.sleep(0.5)
+
+        problems = await self.extensions.load_problems(self.server.startup_log)
+        strict = [name for name in problems if self.extensions.get(name).strict]
+        for name, found in problems.items():
+            result.warnings.append(f'{name}: {"; ".join(found)}')
+            logger.warning(f'Extension {name} did not load: {"; ".join(found)}')
+        if strict:
+            raise UpdateFailed(f'Strict extension(s) {", ".join(strict)} did not load')
 
     async def _backup(self) -> str:
         """

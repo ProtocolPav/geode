@@ -10,6 +10,23 @@ server:
     version: null # e.g. "0.11.17". Endstone installs the BDS version it supports
     path: /endstone # Endstone's virtual environment. Mount a volume here so it survives image rebuilds
 
+  # Extensions Geode installs, pins, updates (through the update flow above) and removes on each start.
+  # kind: plugin (Endstone plugins; need runtime: endstone) or addon (behaviour/resource packs, installed into the
+  # world in server.properties' level-name and enabled in its world_*_packs.json).
+  # source: {pypi: <package>} or {github: <owner/repo>, asset: <file name pattern>} (addons: GitHub only).
+  # version: null follows the latest release; a version pins it. enabled: false removes it on the next start.
+  # strict: true rolls an update back if this extension does not load afterwards; otherwise it is only reported.
+  # Plugins and packs installed by hand are listed by GET /extensions and never changed. Removing an entry here
+  # leaves what it installed in place, as unmanaged.
+  extensions:
+    - name: endweave # Lets clients on other protocol versions join (https://github.com/EndstoneMC/endweave)
+      kind: plugin
+      source: {pypi: endstone-endweave}
+    # - name: amethyst
+    #   kind: addon
+    #   source: {github: ProtocolPav/amethyst, asset: "amethyst-v*.zip"}
+    #   strict: true
+
 # Backup Configuration
 backup:
   enabled: true

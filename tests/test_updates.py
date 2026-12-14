@@ -65,18 +65,57 @@ class ReinstallRuntime(VersionedRuntime):
     rollback_files = ()
 
 
+class Extensions:
+    """Stand-in for ExtensionManager: one addon, 'amethyst', at version 1."""
+
+    def __init__(self, update=None, problems=None, strict=False, configured=False):
+        self.settings = [SimpleNamespace(name='amethyst', strict=strict)] if configured or update or problems else []
+        self.version = '1'
+        self.update = update
+        self.problems = problems or {}
+        self.installs = []
+        self.checked_lines = None
+
+    def active(self):
+        return self.settings
+
+    def get(self, name):
+        return next(e for e in self.settings if e.name == name)
+
+    async def prepare(self):
+        pass
+
+    async def installed_versions(self):
+        return {'amethyst': self.version} if self.settings else {}
+
+    def pinned_versions(self):
+        return {}
+
+    async def available_update(self):
+        return self.update
+
+    async def install_versions(self, versions, best_effort=False):
+        self.installs.append(dict(versions))
+        self.version = versions.get('amethyst', self.version)
+        return []
+
+    async def load_problems(self, lines):
+        self.checked_lines = list(lines)
+        return self.problems if self.version != '1' else {}
+
+
 @pytest.fixture
 def setup(tmp_path, relay):
     server_dir = tmp_path / 'server'
     server_dir.mkdir()
     (server_dir / 'server.properties').write_text('level-name=Test\n')
 
-    def make(update, cls=VersionedRuntime):
+    def make(update, cls=VersionedRuntime, extensions=None):
         runtime = cls(server_dir, update)
-        server = BedrockServer(runtime)
+        server = BedrockServer(runtime, extensions or Extensions())
         server.status = 'stopped'
         geode = SimpleNamespace(server=server, initiate_save=mock.AsyncMock())
-        manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', start_timeout=5)
+        manager = UpdateManager(geode, snapshot_dir=tmp_path / 'snapshot', start_timeout=5, load_check_delay=0)
         return manager, runtime, server
 
     backup = mock.MagicMock()
@@ -231,3 +270,69 @@ def test_is_mount_reads_the_kernel_mount_table(tmp_path):
     with mock.patch('src.updates.Path.read_text', return_value=table):
         assert is_mount(bind)  # same filesystem, so os.path.ismount alone would miss it
         assert not is_mount(tmp_path)
+
+
+def test_extension_updates_are_part_of_the_version_set(setup):
+    async def scenario():
+        extensions = Extensions(update={'amethyst': '2'})
+        manager, runtime, server = setup.make(None, extensions=extensions)
+        assert await manager.available_update() == {'amethyst': '2'}
+        result = await manager.apply()
+        try:
+            assert result.outcome == 'updated', result.error
+            assert result.previous == {'minecraft': '1.0', 'endstone': '1.0', 'amethyst': '1'}
+            assert runtime.installs == []  # the runtime is not touched
+            assert extensions.installs == [{'amethyst': '2'}]
+            assert 'Server started.' in extensions.checked_lines
+            assert result.warnings == []
+        finally:
+            await finish(server)
+
+    asyncio.run(scenario())
+
+
+def test_runtime_update_still_runs_the_plugin_check(setup):
+    async def scenario():
+        extensions = Extensions(configured=True)
+        manager, runtime, server = setup.make({'endstone': '2.0'}, extensions=extensions)
+        result = await manager.apply()
+        try:
+            assert result.outcome == 'updated', result.error
+            assert extensions.installs == [{}]
+        finally:
+            await finish(server)
+
+    asyncio.run(scenario())
+
+
+def test_strict_extension_that_does_not_load_rolls_back(setup):
+    async def scenario():
+        extensions = Extensions(update={'amethyst': '2'}, problems={'amethyst': ['not in the pack stack']}, strict=True)
+        manager, runtime, server = setup.make(None, extensions=extensions)
+        result = await manager.apply()
+        try:
+            assert result.outcome == 'rolled_back', result.error
+            assert 'amethyst did not load' in result.error
+            assert result.warnings == ['amethyst: not in the pack stack']
+            assert extensions.installs == [{'amethyst': '2'}, {'amethyst': '1'}]
+            setup.restoration.assert_called_once_with(result.backup)
+            assert server.status == 'started'
+        finally:
+            await finish(server)
+
+    asyncio.run(scenario())
+
+
+def test_extension_that_does_not_load_is_reported(setup):
+    async def scenario():
+        extensions = Extensions(update={'amethyst': '2'}, problems={'amethyst': ['not in the pack stack']})
+        manager, runtime, server = setup.make(None, extensions=extensions)
+        result = await manager.apply()
+        try:
+            assert result.outcome == 'updated', result.error
+            assert result.warnings == ['amethyst: not in the pack stack']
+            assert extensions.installs == [{'amethyst': '2'}]
+        finally:
+            await finish(server)
+
+    asyncio.run(scenario())

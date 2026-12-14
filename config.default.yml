@@ -1,6 +1,6 @@
 # Server Runtime Configuration
 server:
-  runtime: bds # bds: plain Bedrock Dedicated Server. endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone)
+  runtime: endstone # endstone: run BDS through Endstone (https://github.com/EndstoneMC/endstone). bds: plain Bedrock Dedicated Server
   # Pins. null follows the latest release through Geode's update flow (backup, install, start, roll back if the
   # server does not start). A version holds it there. A pin older than what is installed is refused: restore a
   # backup from before the update instead (a world opened by a newer BDS may not load on an older one).
@@ -33,14 +33,10 @@ server:
     #     errors: '\[Amethyst\] Error loading'
 
 # Backup Configuration
+# Where backups go is chosen by the CLOUD_SERVICE environment variable (local or gcloud), set when the image is built.
+# For gcloud, point GOOGLE_APPLICATION_CREDENTIALS at your service account key file.
 backup:
-  enabled: true
-  location: "local"  # Options: local, s3, gcloud
-  bucket_name: "everthorn-buckets-be" # Required if using gcloud or s3
-  gcloud_api_key: ""  # DEPRECATED. USE ENVIRONMENT VARIABLE SET GOOGLE_APPLICATION_CREDENTIALS TO YOUR IAM KEYFILE.JSON
-  aws_credentials:  # Required if using s3
-    access_key: ""
-    secret_key: ""
+  bucket_name: "everthorn-buckets-be" # gcloud: the bucket backups are uploaded to
 
   hourly_backups:
     cloud_subdirectory: "hourly"
@@ -58,49 +54,10 @@ backup:
   include_addons: true # Backup the addons that are on your world
   include_server_files: true # Backup server files like server.properties and allowlist.json
 
-# WARNING: Ensure cloud credentials are set correctly to avoid backup failures.
-
-# Discord Relay Configuration
-discord_relay:
-  nexuscore_api_key: ""
-  discord_guild_id: "1213827104945471538" # Temporarily needed. In future the API Key will automatically know the guild.
-  relay_events:
-    server_start_stop: true
-    server_crashes: true
-    player_joins_leaves: true
-    player_deaths: true
-    chat: true
-    quest_completion: true
-    backups: true
-    server_messages: true
-
-# Amethyst Addon Configuration
-amethyst_addon:
-  enable: true
-  world_border: # Players outside world border get inflicted with damage
-    enabled: true
-    overworld_radius: 2000
-    nether_radius: 2500
-    end_radius: 500
-  elytra_remove_mending: true # Replaces Mending with Curse of Vanishing on elytras
-  interactions_logging: true # Log interactions for statistics in Discord
-
-# Restart Configuration
-restarts:
-  enabled: true
-  interval_hours: 72 # Frequent restarts may disrupt gameplay. Adjust interval based on server activity.
+# The Discord relay (server start, stop, crash and broadcast messages) goes through Nexuscore. Its credentials are
+# the NEXUSCORE_CLIENT_ID and NEXUSCORE_CLIENT_SECRET environment variables (see .env.example).
 
 # Update Configuration
 updates:
   auto_update_on_start: true # When Geode starts, apply a pending update through the update flow (backup, roll back on failure)
   auto_update_if_empty: true # If server is empty for 20 minutes and updates are available, apply them
-
-# Maintenance Mode Configuration
-maintenance:
-  allowed_players: # Choose gamertags which are not OP to be allowed during maintenance mode
-    - "Player1"
-    - "Player2"
-
-# Rollback Configuration
-rollbacks:
-  auto_rollback_on_crash: true  # WARNING: May cause loss of progress since the last backup.

@@ -5,12 +5,12 @@
 <h1 align="center">Geode</h1>
 
 <p align="center">
-  <strong>A wrapper for Minecraft Bedrock Dedicated Server</strong>
+  <strong>An admin and control layer for Minecraft Bedrock Dedicated Server and Endstone</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Minecraft-Bedrock%20Edition-green?style=flat" alt="Minecraft Bedrock"/>
-  <img src="https://img.shields.io/badge/Python-3.11+-blue?style=flat" alt="Python 3.11+"/>
+  <img src="https://img.shields.io/badge/Python-3.12-blue?style=flat" alt="Python 3.12"/>
   <img src="https://img.shields.io/badge/Docker-Ready-2496ED?style=flat&logo=docker" alt="Docker Ready"/>
 </p>
 
@@ -18,22 +18,24 @@
 
 ## What is Geode?
 
-Geode wraps the official **Bedrock Dedicated Server**, giving you vanilla gameplay with extensive management features: automatic backups, scheduled restarts, live map rendering, and a REST API for control.
+Geode runs the official **Bedrock Dedicated Server**, either directly or through [Endstone](https://github.com/EndstoneMC/endstone), and handles everything that has to keep working while the server is down: its lifecycle, updates with automatic rollback, extensions, backups and restores, crash reporting, map rendering and a REST API.
+
+In-game features (chat, joins and leaves, the whitelist, quests) belong to [Amethyst](https://github.com/ProtocolPav/amethyst), an addon Geode can install and keep up to date.
 
 ## Features
 
-| Feature                     | Status                |
-|-----------------------------|-----------------------|
-| Auto-update Bedrock Server  | ✅                     |
-| Scheduled automatic backups | ✅                     |
-| Cloud storage (GCS, S3)     | ✳️ (GCS only)         |
-| Restore backups             | ✅                     |
-| Map rendering via Unmined   | ✅                     |
-| Scheduled server restarts   | ✅                     |
-| REST API for server control | ✅                     |
-| Discord relay integration   | 🚧 Under construction |
-| Web GUI dashboard           | 🚧 Under construction |
-| Player statistics tracking  | 🚧 Under construction |
+| Feature                                       | Status                |
+|-----------------------------------------------|-----------------------|
+| Bedrock Dedicated Server or Endstone runtime  | ✅                     |
+| Pinned updates with backup and rollback       | ✅                     |
+| Extensions: Endstone plugins and addons       | ✅                     |
+| Scheduled automatic backups                   | ✅                     |
+| Cloud storage                                 | ✳️ (GCS only)         |
+| Restore backups                               | ✅                     |
+| Map rendering via Unmined                     | ✅                     |
+| Discord relay of server events (via Nexuscore)| ✅                     |
+| REST API for server control                   | ✅ (no authentication) |
+| Web GUI dashboard                             | 🚧 Under construction |
 
 ---
 
@@ -41,31 +43,16 @@ Geode wraps the official **Bedrock Dedicated Server**, giving you vanilla gamepl
 
 ### Prerequisites
 
-- Docker & Docker Compose
-- (Optional) Google Cloud or AWS account for cloud backups
-
-### Run with Docker Compose (Recommended)
-
-```bash
-# Clone the repository
-git clone https://github.com/your-org/geode.git
-cd geode
-
-# Create your config file
-cp config.default.yml config.yml
-
-# Edit configuration
-nano config.yml
-
-# Start the server
-docker-compose up -d
-```
-
-Geode will automatically download the latest Bedrock Dedicated Server and start it on port `19132`.
+- Docker on an x86_64 Linux host (BDS only runs there)
+- (Optional) A Google Cloud Storage bucket for cloud backups
+- (Optional) [Nexuscore](https://github.com/ProtocolPav/nexuscore) credentials in `.env` (see `.env.example`) for the Discord relay
 
 ### Run with Docker
 
 ```bash
+# Create your config file and edit it
+cp config.default.yml config.yml
+
 # Build the image
 docker build -t geode .
 
@@ -76,6 +63,8 @@ docker run -d \
   -p 8000:8000 \
   -v ./config.yml:/geode/config.yml \
   -v ./server:/server \
+  -v geode-endstone:/endstone \
+  --env-file .env \
   geode
 
 # Run with Google Cloud backups
@@ -94,15 +83,15 @@ docker run -d \
 
 ### Main Configuration
 
-Edit `config.yml` to configure backups, restarts, Discord relay, and other settings. See `config.default.yml` for all available options.
+Edit `config.yml` to configure the runtime, extensions, backups and updates. See `config.default.yml` for all available options.
 
 ### Server Runtime (BDS or Endstone)
 
-Geode runs plain Bedrock Dedicated Server by default. It can instead run BDS through [Endstone](https://github.com/EndstoneMC/endstone), which keeps vanilla gameplay and adds a plugin API:
+Geode runs BDS through [Endstone](https://github.com/EndstoneMC/endstone), which keeps vanilla gameplay and adds a plugin API, or runs plain Bedrock Dedicated Server. `config.default.yml` uses Endstone; a config without `server.runtime` uses plain BDS:
 
 ```yaml
 server:
-  runtime: endstone   # or: bds (default)
+  runtime: endstone   # or: bds
   bds:
     version: null      # runtime: bds. null follows the latest release; "1.26.70.3" holds it
   endstone:
@@ -185,7 +174,8 @@ POST /controls/stop     # Stop the server
 POST /controls/restart  # Restart the server
 GET  /controls/logs     # Live log stream (SSE)
 GET  /updates           # Installed, available and pinned versions, last update result
-POST /updates/apply     # Apply the available update (backup first, rollback on Endstone)
+POST /updates/apply     # Apply the available update (backup first, rollback on failure)
+GET  /extensions        # Managed and hand-installed plugins and packs
 ```
 
 Full API documentation available at `/api/docs` when the server is running.
@@ -193,26 +183,21 @@ Full API documentation available at `/api/docs` when the server is running.
 ---
 
 ## Roadmap
-The goal for Geode is to be super easy to install and run. As of now, it is quite involved. There is also currently no GUI to manage your server.
 
-These are *some* future roadmap items, in no particular order:
-- [ ] Simple Web GUI dashboard
-- [ ] World management
-- [ ] Run multiple BDS instances at once
-- [ ] Resource & Behaviour Pack management
-- [ ] Automated crash recovery improvements
-- [ ] Local database for config instead of `config.yml`
-- [ ] Server & Geode statistics (Backup times, Server load, etc.)
-- [ ] More Cloud Storage options (Google Drive, Dropbox?)
-- [ ] Simple, lightweight plugin support (For extensive game management, use Mojang's Scripting API)
-- [ ] Automatically update and install [Amethyst](https://github.com/ProtocolPav/amethyst), an addon designed to work together
-- [ ] Support for No-[Nexuscore](https://github.com/ProtocolPav/nexuscore)
+Planned work is tracked in [GitHub issues](https://github.com/ProtocolPav/geode/issues), among them:
+
+- [ ] One operation queue for backups, map renders, restores and updates ([#93](https://github.com/ProtocolPav/geode/issues/93))
+- [ ] Backup scheduling and retention tiers ([#92](https://github.com/ProtocolPav/geode/issues/92))
+- [ ] Structured JSON logs over the API ([#89](https://github.com/ProtocolPav/geode/issues/89))
+- [ ] An API with authentication and first-run setup ([#88](https://github.com/ProtocolPav/geode/issues/88))
+- [ ] Geode UI with a settings store instead of `config.yml` ([#85](https://github.com/ProtocolPav/geode/issues/85))
+- [ ] Multiple worlds ([#49](https://github.com/ProtocolPav/geode/issues/49))
 
 ---
 
 ## Acknowledgments
 
 - [Bedrock Dedicated Server](https://www.minecraft.net/en-us/download/server/bedrock) by Mojang
-- [Endstone](https://github.com/EndstoneMC/endstone) as an optional server runtime
+- [Endstone](https://github.com/EndstoneMC/endstone) server runtime
 - [Unmined](https://unmined.net/) for map rendering
 - [Sanic](https://sanic.readthedocs.io/) async web framework

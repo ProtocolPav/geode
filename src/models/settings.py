@@ -40,6 +40,24 @@ class GithubSource(BaseModel):
         return value
 
 
+class LoadCheck(BaseModel):
+    """Log patterns (regular expressions) that tell whether an extension loaded, beyond Geode's own checks."""
+    model_config = ConfigDict(extra='forbid')
+
+    expect: str | None = None  # A line that must appear, e.g. "\\[Amethyst\\] Loaded"
+    errors: str | None = None  # Lines that mean it failed, e.g. "\\[Amethyst\\] Error loading"
+
+    @field_validator('expect', 'errors')
+    @classmethod
+    def check_pattern(cls, value: str | None) -> str | None:
+        if value is not None:
+            try:
+                re.compile(value)
+            except re.error as e:
+                raise ValueError(f'{value!r} is not a valid regular expression: {e}')
+        return value
+
+
 RESERVED_NAMES = {'minecraft', 'endstone', 'bds'}  # Version-set keys of the runtimes
 
 
@@ -56,6 +74,7 @@ class ExtensionSettings(BaseModel):
     version: str | None = None  # Pin. None follows the latest release through the update flow
     enabled: bool = True  # false removes it on the next start
     strict: bool = False  # A failed load after an update rolls the update back, instead of only being reported
+    load_check: LoadCheck | None = None  # Extra log patterns for the load check after a start
 
     @field_validator('name')
     @classmethod

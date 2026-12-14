@@ -139,3 +139,26 @@ def test_unmanaged(server, tmp_path):
         {'kind': 'addon', 'name': None, 'version': None, 'id': '44444444-4444-4444-4444-444444444444',
          'location': None, 'missing': True},
     ]
+
+
+@pytest.mark.parametrize('bds, ok', [('1.26.70.3', True), ('26.80', True), ('1.26.60.1', False), (None, True)])
+def test_target_json_in_the_release(server, tmp_path, bds, ok):
+    archive = release(tmp_path / 'a.zip')
+    with zipfile.ZipFile(archive, 'a') as z:
+        z.writestr('target.json', json.dumps({'minecraft': '1.26.70', 'amethyst': '2.0.0'}))
+    if ok:
+        AddonWorld(server).install('amethyst', '2.0.0', archive, bds)
+    else:
+        with pytest.raises(AddonError, match='built for BDS 1.26.70'):
+            AddonWorld(server).install('amethyst', '2.0.0', archive, bds)
+        assert enabled(server) == []
+
+
+def test_string_manifest_versions_become_arrays_in_the_world(server, tmp_path):
+    archive = tmp_path / 'a.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('behaviour_pack/manifest.json', json.dumps({
+            'format_version': 2, 'header': {'name': 'BP', 'uuid': BP, 'version': '2.20.1'},
+            'modules': [{'type': 'script', 'uuid': OTHER}]}))
+    AddonWorld(server).install('amethyst', '2.20.1', archive)
+    assert enabled(server) == [{'pack_id': BP, 'version': [2, 20, 1]}]

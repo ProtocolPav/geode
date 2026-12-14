@@ -102,6 +102,13 @@ def version_key(version) -> tuple[int, ...]:
     return tuple(int(v) for v in version or [])
 
 
+def world_version(version):
+    """world_*_packs.json lists versions as [major, minor, patch]; newer manifests may write "major.minor.patch"."""
+    if isinstance(version, str) and re.fullmatch(r'\d+\.\d+\.\d+', version):
+        return [int(part) for part in version.split('.')]
+    return version
+
+
 class AddonWorld:
     def __init__(self, server_dir: Path, level: str | None = None):
         self.server_dir = server_dir
@@ -158,6 +165,7 @@ class AddonWorld:
             packs = find_packs(extracted)
             if not packs:
                 raise AddonError(f'{name} {version} contains no behaviour or resource pack')
+            self._check_target(name, version, extracted / 'target.json', bds_version)
             self._check(name, version, packs, bds_version)
 
             old = self.managed(name)
@@ -178,6 +186,15 @@ class AddonWorld:
                 self._enable(pack_type, [p for p in installed if p.type == pack_type], [p.uuid for p in old])
 
         return installed
+
+    @staticmethod
+    def _check_target(name: str, version: str, target_file: Path, bds_version: str | None):
+        """A release may name the oldest BDS it runs on in a target.json at its root (Amethyst does)."""
+        if not bds_version or not target_file.is_file():
+            return
+        target = read_json(target_file).get('minecraft')
+        if target and minecraft_key(target) > minecraft_key(bds_version):
+            raise AddonError(f'{name} {version} is built for BDS {target}, and the server runs {bds_version}')
 
     def _check(self, name: str, version: str, packs: list[Pack], bds_version: str | None):
         if bds_version:
@@ -203,7 +220,7 @@ class AddonWorld:
         position = next((i for i, e in enumerate(entries) if e.get('pack_id') in replaced), len(entries))
         entries = [e for e in entries if e.get('pack_id') not in replaced]
         position = min(position, len(entries))
-        new = [{'pack_id': p.uuid, 'version': p.version} for p in packs]
+        new = [{'pack_id': p.uuid, 'version': world_version(p.version)} for p in packs]
         entries[position:position] = new
         self._write_enabled(pack_type, entries)
 

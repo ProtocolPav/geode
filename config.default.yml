@@ -16,6 +16,8 @@ server:
   # source: {pypi: <package>} or {github: <owner/repo>, asset: <file name pattern>} (addons: GitHub only).
   # version: null follows the latest release; a version pins it. enabled: false removes it on the next start.
   # strict: true rolls an update back if this extension does not load afterwards; otherwise it is only reported.
+  # A GitHub release may carry a target.json asset, {"minecraft": "<oldest BDS it runs on>"}: releases for a newer
+  # BDS than the server runs are passed over (Amethyst publishes one).
   # Plugins and packs installed by hand are listed by GET /extensions and never changed. Removing an entry here
   # leaves what it installed in place, as unmanaged.
   extensions:
@@ -25,7 +27,10 @@ server:
     # - name: amethyst
     #   kind: addon
     #   source: {github: ProtocolPav/amethyst, asset: "amethyst-v*.zip"}
-    #   strict: true
+    #   strict: true # Roll back an update after which Amethyst does not load
+    #   load_check: # Log patterns (regular expressions) on top of Geode's own pack checks
+    #     expect: '\[Amethyst\] Loaded'
+    #     errors: '\[Amethyst\] Error loading'
 
 # Backup Configuration
 backup:

@@ -7,9 +7,13 @@ import time
 from dataclasses import dataclass
 
 import httpx
+from sanic.log import logger
 from packaging.version import InvalidVersion, Version
 
 from src.models.settings import GithubSource, PypiSource
+from src.runtimes.endstone import minecraft_key
+
+TARGET_ASSET = 'target.json'  # Optional release asset: {"minecraft": "<oldest BDS it runs on>"}
 
 GITHUB_API = 'https://api.github.com'
 PYPI_API = 'https://pypi.org/pypi'
@@ -22,6 +26,7 @@ class Release:
     requirement: str | None = None  # PyPI: what uv installs
     url: str | None = None  # GitHub: the asset's download URL
     filename: str | None = None
+    target: str | None = None  # GitHub: the BDS version from the release's target.json, if it has one
 
 
 class ReleaseNotFound(Exception):
@@ -64,24 +69,48 @@ def _asset(release: dict, pattern: str) -> dict | None:
     return next((a for a in release.get('assets', []) if fnmatch.fnmatch(a['name'], pattern)), None)
 
 
-def _github_release(release: dict, source: GithubSource) -> Release:
+async def _github_release(release: dict, source: GithubSource) -> Release:
     asset = _asset(release, source.asset)
     if asset is None:
         raise ReleaseNotFound(f'{source.github} {release["tag_name"]} has no asset matching {source.asset}')
-    return Release(version=tag_version(release['tag_name']), url=asset['browser_download_url'], filename=asset['name'])
+
+    target = None
+    target_asset = next((a for a in release.get('assets', []) if a['name'] == TARGET_ASSET), None)
+    if target_asset:
+        target = (await _get_json(target_asset['browser_download_url'])).get('minecraft')
+
+    return Release(version=tag_version(release['tag_name']), url=asset['browser_download_url'], filename=asset['name'],
+                   target=target)
 
 
-async def latest(source: PypiSource | GithubSource) -> Release:
-    """The newest stable release: PyPI's current version, or the newest GitHub release with a matching asset."""
+def runs_on(release: Release, minecraft: str | None) -> bool:
+    """Whether the server's BDS is at least the release's target. Unknown on either side counts as yes."""
+    return not (release.target and minecraft) or minecraft_key(minecraft) >= minecraft_key(release.target)
+
+
+async def latest(source: PypiSource | GithubSource, minecraft: str | None = None) -> Release:
+    """
+    The newest stable release: PyPI's current version, or the newest GitHub release with a matching asset. With the
+    server's BDS version, a GitHub release whose target.json names a newer BDS is passed over for an older one.
+    """
     if isinstance(source, PypiSource):
         data = await _get_json(f'{PYPI_API}/{source.pypi}/json')
         version = data['info']['version']
         return Release(version=version, requirement=f'{source.pypi}=={version}')
 
     releases = await _get_json(f'{GITHUB_API}/repos/{source.github}/releases?per_page=30')
+    skipped = []
     for release in releases:
-        if not release['draft'] and not release['prerelease'] and _asset(release, source.asset):
-            return _github_release(release, source)
+        if release['draft'] or release['prerelease'] or not _asset(release, source.asset):
+            continue
+        found = await _github_release(release, source)
+        if runs_on(found, minecraft):
+            if skipped:
+                logger.info(f'{source.github}: {", ".join(skipped)} need a newer BDS than {minecraft}; using {found.version}')
+            return found
+        skipped.append(f'{found.version} (BDS {found.target})')
+    if skipped:
+        raise ReleaseNotFound(f'{source.github}: every release needs a newer BDS than {minecraft}: {", ".join(skipped)}')
     raise ReleaseNotFound(f'{source.github} has no release with an asset matching {source.asset}')
 
 
@@ -97,7 +126,7 @@ async def release(source: PypiSource | GithubSource, version: str) -> Release:
             if e.response.status_code == 404:
                 continue
             raise
-        return _github_release(data, source)
+        return await _github_release(data, source)
     raise ReleaseNotFound(f'{source.github} has no release tagged {version} or v{version}')
 
 

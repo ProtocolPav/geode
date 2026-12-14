@@ -29,7 +29,7 @@ class UpdateFailed(Exception):
 @dataclass
 class UpdateResult:
     started_at: datetime
-    outcome: Literal['running', 'up_to_date', 'updated', 'rolled_back', 'failed'] = 'running'
+    outcome: Literal['running', 'up_to_date', 'updated', 'rolled_back', 'failed', 'cancelled'] = 'running'
     previous: dict[str, str | None] = field(default_factory=dict)
     target: dict[str, str] = field(default_factory=dict)
     backup: str | None = None
@@ -122,6 +122,10 @@ class UpdateManager:
                     await self._update(result, target, back_up, restore_world)
                 else:
                     result.outcome = 'up_to_date'
+            except asyncio.CancelledError:
+                result.outcome = 'cancelled'  # Preemption: the next start picks the update up again
+                result.error = 'Cancelled'
+                raise
             except Exception as e:
                 logger.exception(f'Update failed: {e}')
                 if result.outcome == 'running':

@@ -20,6 +20,7 @@ updates_blueprint = Blueprint('updates', '/updates')
 )
 async def update_status(request, geode: Geode):
     status = await geode.updates.status()
+    status['in_progress'] = status['in_progress'] or geode.operations.find('update') is not None  # Queued too
     if status['last_result'] is not None:
         status['last_result'] = asdict(status['last_result'])
 

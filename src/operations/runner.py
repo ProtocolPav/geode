@@ -11,7 +11,7 @@ from src.operations.activity import ActivityTracker
 from src.operations.context import Ctx, Limits
 from src.operations.kinds import RUN, backup
 from src.operations.models import Lanes, Operation, OperationFailed, OperationKind, OperationRefused
-from src.operations.snapshots import Snapshot, SnapshotStore
+from src.operations.snapshots import SnapshotStore
 from src.operations.steps import Steps
 
 if TYPE_CHECKING:
@@ -178,29 +178,6 @@ class OperationRunner:
             op.step = None
 
     # Operations
-
-    async def _map_render(self, op: Operation) -> dict:
-        latest = self.snapshots.latest()
-        if latest and not self.activity.changed_since(latest.created_at):
-            snapshot = self.snapshots.acquire(latest)
-        else:
-            async with self.lanes.world.hold(op):
-                snapshot = await backup.take_snapshot(op, self.ctx())
-
-        with self.snapshots.using(snapshot):
-            async with self.lanes.render.hold(op, 'rendering'):
-                if self.server.status == 'started':
-                    self.server.emit('broadcast.announcement', 'A Map Update is in progress. Expect reduced server performance.')
-                try:
-                    layers = await asyncio.wait_for(self.steps.render(snapshot), self.limits.render)
-                except asyncio.TimeoutError:
-                    raise OperationFailed(f'The map render took longer than {self.limits.render:.0f}s')
-
-        if layers.get('completed') and self.server.status == 'started':
-            self.server.emit('broadcast.message', 'Map Update complete!')
-        if not layers.get('completed'):
-            raise OperationFailed(f'No map layer rendered ({", ".join(layers.get("failed", []))} failed)')
-        return {**layers, 'snapshot': snapshot.created_at.isoformat()}
 
     async def _start(self, op: Operation) -> dict:
         async with self.lanes.world.hold(op, 'starting the server'):

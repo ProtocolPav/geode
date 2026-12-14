@@ -5,7 +5,6 @@ from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-from sanic.exceptions import SanicException
 
 from src.models.updates import UpdateStatus
 from src.routes.updates import apply_update, update_status
@@ -43,26 +42,37 @@ def test_status():
     assert body['in_progress'] is False
 
 
-def test_apply_runs_in_background_and_refuses_a_second():
+def test_apply_queues_an_update_and_a_second_request_joins_it(tmp_path):
     async def scenario():
+        from src.operations.runner import OperationRunner
+        from src.operations.snapshots import SnapshotStore
+
         geode = make_geode()
+        geode.operations = OperationRunner(geode.server, geode.updates, SnapshotStore(tmp_path),
+                                           activity=SimpleNamespace(describe=lambda: {}))
         started = asyncio.Event()
         release = asyncio.Event()
 
         async def slow_apply():
-            async with geode.updates.lock:
-                started.set()
-                await release.wait()
+            started.set()
+            await release.wait()
+            return UpdateResult(started_at=datetime.now(), outcome='updated')
         geode.updates.apply = slow_apply
 
         response = await apply_update(None, geode)
         assert response.status == 202
+        first = json.loads(response.body)
+        assert first['kind'] == 'update'
         await started.wait()
 
-        with pytest.raises(SanicException) as error:
-            await apply_update(None, geode)
-        assert error.value.status_code == 409
+        second = json.loads((await apply_update(None, geode)).body)
+        assert second['id'] == first['id']
+        assert second['triggers'] == ['API', 'API']
+
         release.set()
+        op = await geode.operations.get(first['id']).wait()
+        assert op.state == 'succeeded'
+        assert op.result['outcome'] == 'updated'
 
     asyncio.run(scenario())
 

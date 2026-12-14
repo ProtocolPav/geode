@@ -8,6 +8,8 @@ from src.cloud_services.base import get_cloud_service
 from src.geode import Geode
 from src.handlers.config import ConfigHandler
 from src.models.backups import BackupsList, RestoreBackup
+from src.models.operations import OperationModel
+from src.routes.operations import accepted
 
 backups_blueprint = Blueprint('backups', '/backups')
 
@@ -22,24 +24,20 @@ async def list_backups(request, geode: Geode):
 
 @backups_blueprint.post('/')
 @openapi.definition(
-    response=Response(status=201, description="Backup Initiated"),
-    summary="Initiate a backup"
+    response=Response(OperationModel.doc_schema(), status=202,
+                      description="Backup queued (or joined a queued one); follow it with GET /operations/{id}"),
+    summary="Back up the world"
 )
 async def initiate_backup(request, geode: Geode):
-    geode.ensure_not_updating()
-    await geode.initiate_save('backup')
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('backup', 'API'))
 
 @backups_blueprint.post('/restore')
 @openapi.definition(
     body=RequestBody(RestoreBackup, required=True),
-    response=Response(status=201, description="Backup Restored"),
-    summary="Restore a backup"
+    response=Response(OperationModel.doc_schema(), status=202,
+                      description="Restore queued; follow it with GET /operations/{id}"),
+    summary="Restore a backup: back up the current world, stop, restore, start"
 )
 @validate(json=RestoreBackup)
 async def restore_backup(request, geode: Geode, body: RestoreBackup):
-    geode.ensure_not_updating()
-    await geode.restore_backup(body.full_path)
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('restore', 'API', path=body.full_path))

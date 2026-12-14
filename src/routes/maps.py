@@ -7,6 +7,8 @@ from sanic_ext import openapi
 from sanic_ext.extensions.openapi.definitions import Response
 
 from src.geode import Geode
+from src.models.operations import OperationModel
+from src.routes.operations import accepted
 
 maps_blueprint = Blueprint('maps', '/maps')
 
@@ -55,10 +57,9 @@ async def get_map(request: Request, layer: str, zoomlevel: int, x: int, z: int):
 
 @maps_blueprint.post('/')
 @openapi.definition(
-    response=Response(status=201, description="Map Render Initiated"),
-    summary="Initiate a map render"
+    response=Response(OperationModel.doc_schema(), status=202,
+                      description="Map render queued (or joined the queued one); follow it with GET /operations/{id}"),
+    summary="Render the map"
 )
 async def initiate_map_render(request, geode: Geode):
-    await geode.initiate_save('map_update')
-
-    return sanic.empty(status=201)
+    return accepted(geode.operations.submit('map_render', 'API'))

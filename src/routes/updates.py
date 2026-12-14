@@ -1,14 +1,14 @@
-import asyncio
 from dataclasses import asdict
 
 import sanic
 from sanic import Blueprint
-from sanic.exceptions import SanicException
 from sanic_ext import openapi
 from sanic_ext.extensions.openapi.definitions import Response
 
 from src.geode import Geode
+from src.models.operations import OperationModel
 from src.models.updates import UpdateStatus
+from src.routes.operations import accepted
 
 updates_blueprint = Blueprint('updates', '/updates')
 
@@ -29,15 +29,10 @@ async def update_status(request, geode: Geode):
 @updates_blueprint.post('/apply')
 @openapi.definition(
     response=[
-        Response(status=202, description="Update started; follow it with GET /updates"),
-        Response(status=409, description="An update is already in progress"),
+        Response(OperationModel.doc_schema(), status=202,
+                 description="Update queued, or the update already queued or running; follow it with GET /operations/{id}"),
     ],
     summary="Apply the available update: back up, install, start, and roll back if the server does not start"
 )
 async def apply_update(request, geode: Geode):
-    if geode.updates.in_progress:
-        raise SanicException('An update is already in progress', status_code=409)
-
-    asyncio.create_task(geode.updates.apply(), name='Server Update')
-
-    return sanic.empty(status=202)
+    return accepted(geode.operations.submit('update', 'API'))

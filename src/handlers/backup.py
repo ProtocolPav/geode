@@ -85,7 +85,8 @@ class BackupHandler:
             target = dst / extra_file.relative_to(self.server_path)
 
             if extra_file.exists() and extra_file.is_dir():
-                shutil.copytree(extra_file, target)
+                # from_disk() file lists already include the pack folders, so the target may exist
+                shutil.copytree(extra_file, target, dirs_exist_ok=True)
             elif extra_file.exists():
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(extra_file, target)

@@ -21,20 +21,25 @@ from src.server import BedrockServer
 from tests.test_lifecycle import FakeRuntime, wait_for
 
 # A stand-in for BDS that answers the save commands like BDS does. The first save query reports a save still
-# running, as BDS often does. Files no-hold / no-resume in its folder make it ignore those commands.
+# running, as BDS often does. A stop during a save hold never exits, like on BDS. Files in its folder change its
+# answers: no-hold / no-resume ignore those commands, refuse-resume refuses the next save resume (BDS does until it
+# has finished saving).
 FAKE_BDS = r'''
 echo "Server started."
 queries=0
+held=0
 while read -r line; do
   echo "$line" >> commands.log
   case "$line" in
-    "save hold") [ -f no-hold ] || echo "Saving..." ;;
+    "save hold") held=1; [ -f no-hold ] || echo "Saving..." ;;
     "save query")
       queries=$((queries + 1))
       if [ $queries -eq 1 ]; then echo "A previous save has not been completed."
       else echo "Data saved. Files are now ready to be copied."; echo "Test/db/000005.ldb:4, Test/level.dat:3"; fi ;;
-    "save resume") [ -f no-resume ] || echo "Changes to the world are resumed." ;;
-    stop) exit 0 ;;
+    "save resume")
+      if [ -f refuse-resume ]; then rm refuse-resume; echo "A previous save has not been completed."
+      elif [ ! -f no-resume ]; then held=0; echo "Changes to the world are resumed."; fi ;;
+    stop) [ $held -eq 1 ] || exit 0 ;;
   esac
 done
 '''

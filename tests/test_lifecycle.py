@@ -1,7 +1,8 @@
 import asyncio
-from types import SimpleNamespace
+import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -16,6 +17,7 @@ sleep 300 &
 echo $! > child.pid
 echo "Server started."
 while read -r line; do
+  printf '%s\n' "$line" >> commands.txt
   case "$line" in
     stop) echo "Quit correctly"; kill $(cat child.pid); exit 0 ;;
     crash) echo "boom" >&2; exit 3 ;;
@@ -75,6 +77,12 @@ def make_server(tmp_path) -> BedrockServer:
     server = BedrockServer(FakeRuntime(tmp_path))
     server.status = 'stopped'
     return server
+
+
+def received(tmp_path) -> list[str]:
+    """The lines the stand-in server read from its console."""
+    commands = tmp_path / 'commands.txt'
+    return commands.read_text().splitlines() if commands.exists() else []
 
 
 def test_stop_is_not_a_crash(tmp_path, relay):
@@ -177,5 +185,43 @@ def test_a_cancelled_start_finishes_the_install_first(tmp_path, relay):
             pass
         assert installed == [True]  # not cut off halfway
         assert server.status == 'stopped' and not server.running
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('command, line', [
+    ('say hi', 'say hi'),
+    ('say one\nstop', 'say one stop'),
+    ('say one\r\n\r\ntwo\rthree', 'say one two three'),
+])
+def test_a_command_is_always_one_line(tmp_path, relay, command, line):
+    async def scenario():
+        server = make_server(tmp_path)
+        await server.start()
+        await wait_for(lambda: server.status == 'started')
+
+        await server.send_command(command)
+        await server.send_command('say end')
+        await wait_for(lambda: 'say end' in received(tmp_path))
+        assert received(tmp_path) == [line, 'say end']
+        await server.kill()
+
+    asyncio.run(scenario())
+
+
+def test_a_discord_message_of_several_lines_is_one_message(tmp_path, relay):
+    async def scenario():
+        server = make_server(tmp_path)
+        await server.start()
+        await wait_for(lambda: server.status == 'started')
+
+        await server.on_broadcast_discord('Steve', 'first\nsecond')
+        await server.send_command('say end')
+        await wait_for(lambda: 'say end' in received(tmp_path))
+        message, end = received(tmp_path)
+        text = json.loads(message.removeprefix('tellraw @a '))['rawtext'][0]['text']
+        assert text.endswith('§7Steve:§r first second')
+        assert end == 'say end'
+        await server.kill()
 
     asyncio.run(scenario())

@@ -22,7 +22,7 @@ class Limits:
     disk_copy: float = 30 * 60  # copying the world files of a stopped server (no save hold at stake)
     resume_margin: float = 30  # slack on top of the steps above before save resume must be confirmed
     resume_min: float = 10  # each save resume gets at least this long to be confirmed
-    cancelled_resume: float = 2  # a cancelled operation sends save resume once and waits this long
+    cancelled_resume: float = 4  # a cancelled operation gets this long to end the hold; less than cancel_grace
     # Upload and render lanes
     upload: float = 60 * 60
     render: float = 3 * 60 * 60

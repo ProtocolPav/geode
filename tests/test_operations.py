@@ -238,6 +238,42 @@ def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
 
     run(scenario())
 
+def test_an_urgent_stop_during_a_refused_resume_releases_the_hold_and_stops_cleanly(live):
+    async def scenario():
+        runner, server = await live.make()
+        (live.dir / 'no-hold').touch()  # Keeps the backup waiting right after save hold
+        (live.dir / 'refuse-resume').touch()
+        runner.limits = Limits(urgent_stop=2)
+        try:
+            backup = runner.submit('backup', 'test')
+            await wait_for(lambda: 'save hold' in commands(live.dir))
+            stop = await runner.submit('stop', 'test', urgent=True).wait()
+            assert backup.state == 'cancelled'
+            assert stop.state == 'succeeded', stop.error
+            assert stop.result['killed'] is False  # A hold left active would make the stop hang
+            assert commands(live.dir) == ['save hold', 'save resume', 'save resume', 'stop']
+        finally:
+            if server.running:
+                await server.kill()
+
+    run(scenario())
+
+
+def test_a_refused_resume_is_sent_again_without_waiting_for_the_time_limit(live):
+    async def scenario():
+        runner, server = await live.make()
+        (live.dir / 'refuse-resume').touch()
+        try:
+            op = await asyncio.wait_for(runner.submit('backup', 'test').wait(), 5)
+            assert op.state == 'succeeded', op.error
+            assert commands(live.dir)[-2:] == ['save resume', 'save resume']
+            assert not server.saving
+        finally:
+            await server.kill()
+
+    run(scenario())
+
+
 def test_copy_world_stops_when_asked(tmp_path):
     server_dir = make_server_dir(tmp_path / 'server')
     stop = threading.Event()

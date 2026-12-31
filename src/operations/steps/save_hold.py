@@ -5,7 +5,7 @@ Every wait has a time limit, and the hold is always released, so a save hold can
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Awaitable
 
 from sanic.log import logger
 
@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from src.server import BedrockServer
 
 QUERY_RETRY = 1  # seconds between save queries while BDS reports "A previous save has not been completed"
+RESUME_RETRY = 0.5  # seconds between save resumes while BDS refuses them with the same answer
 
 
 @asynccontextmanager
@@ -58,9 +59,9 @@ async def _query(server: 'BedrockServer', timeout: float) -> tuple:
 
 async def _resume(server: 'BedrockServer', deadline: float, limits: Limits):
     """
-    Send save resume and wait for it to be confirmed; send it once more if it is not. When the operation is being
-    cancelled (an urgent stop, preemption), send it once and wait briefly: what comes next stops the server, which
-    ends any hold, and must not wait minutes for it.
+    Release the hold and wait for it to be confirmed; try once more if it is not. When the operation is being
+    cancelled (an urgent stop, preemption), try once and wait briefly: what comes next stops the server and must not
+    wait minutes. The hold still has to end first if it can: BDS never exits on a stop while one is active.
     """
     task = asyncio.current_task()
     if task is not None and task.cancelling():
@@ -70,10 +71,8 @@ async def _resume(server: 'BedrockServer', deadline: float, limits: Limits):
     for attempt in range(2):
         if not server.running:
             return  # No process, no hold
-        resumed = server.expect('backup.resume')
         try:
-            await server.send_command('save resume')
-            await _wait(resumed, max(deadline - time.monotonic(), limits.resume_min), 'save resume was not confirmed')
+            await _send_resume(server, max(deadline - time.monotonic(), limits.resume_min))
             return
         except OperationFailed as e:
             logger.error(f'{e}' + ('. Sending save resume again' if attempt == 0 else ''))
@@ -86,15 +85,39 @@ async def _resume(server: 'BedrockServer', deadline: float, limits: Limits):
 async def _resume_once(server: 'BedrockServer', wait: float):
     if not server.running:
         return
-    resumed = server.expect('backup.resume')
     try:
-        await server.send_command('save resume')
-        await _wait(resumed, wait, 'save resume was not confirmed')
+        await _send_resume(server, wait)
     except (OperationFailed, OSError, RuntimeError) as e:
         logger.warning(f'{e} (operation cancelled)')
 
 
-async def _wait(future: asyncio.Future, timeout: float, message: str):
+async def _send_resume(server: 'BedrockServer', timeout: float):
+    """
+    Send save resume and wait for it to be confirmed. BDS refuses it while it is still saving, just after save hold
+    ("A previous save has not been completed"), and the hold stays active: send it again until BDS accepts it.
+    """
+    resumed = server.expect('backup.resume')  # One for every try: a confirmation counts whenever it comes
+    refused = None
+
+    async def until_confirmed():
+        nonlocal refused
+        while not resumed.done():
+            refused = server.expect('backup.error')
+            await server.send_command('save resume')
+            await asyncio.wait({resumed, refused}, return_when=asyncio.FIRST_COMPLETED)
+            if not resumed.done():
+                await asyncio.wait({resumed}, timeout=RESUME_RETRY)
+        return resumed.result()  # Raises ServerStopped if the server exited
+
+    try:
+        await _wait(until_confirmed(), timeout, 'save resume was not confirmed')
+    finally:
+        for future in (resumed, refused):
+            if future is not None and not future.cancel() and not future.cancelled():
+                future.exception()  # Seen here, so asyncio does not log it as never retrieved
+
+
+async def _wait(future: Awaitable, timeout: float, message: str):
     try:
         return await asyncio.wait_for(future, max(timeout, 0))
     except asyncio.TimeoutError:

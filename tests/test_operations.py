@@ -21,20 +21,25 @@ from src.server import BedrockServer
 from tests.test_lifecycle import FakeRuntime, wait_for
 
 # A stand-in for BDS that answers the save commands like BDS does. The first save query reports a save still
-# running, as BDS often does. Files no-hold / no-resume in its folder make it ignore those commands.
+# running, as BDS often does. A stop during a save hold never exits, like on BDS. Files in its folder change its
+# answers: no-hold / no-resume ignore those commands, refuse-resume refuses the next save resume (BDS does until it
+# has finished saving).
 FAKE_BDS = r'''
 echo "Server started."
 queries=0
+held=0
 while read -r line; do
   echo "$line" >> commands.log
   case "$line" in
-    "save hold") [ -f no-hold ] || echo "Saving..." ;;
+    "save hold") held=1; [ -f no-hold ] || echo "Saving..." ;;
     "save query")
       queries=$((queries + 1))
       if [ $queries -eq 1 ]; then echo "A previous save has not been completed."
       else echo "Data saved. Files are now ready to be copied."; echo "Test/db/000005.ldb:4, Test/level.dat:3"; fi ;;
-    "save resume") [ -f no-resume ] || echo "Changes to the world are resumed." ;;
-    stop) exit 0 ;;
+    "save resume")
+      if [ -f refuse-resume ]; then rm refuse-resume; echo "A previous save has not been completed."
+      elif [ ! -f no-resume ]; then held=0; echo "Changes to the world are resumed."; fi ;;
+    stop) [ $held -eq 1 ] || exit 0 ;;
   esac
 done
 '''
@@ -232,6 +237,42 @@ def test_a_cancelled_hold_sends_save_resume_once_without_waiting_long(live):
             await server.kill()
 
     run(scenario())
+
+def test_an_urgent_stop_during_a_refused_resume_releases_the_hold_and_stops_cleanly(live):
+    async def scenario():
+        runner, server = await live.make()
+        (live.dir / 'no-hold').touch()  # Keeps the backup waiting right after save hold
+        (live.dir / 'refuse-resume').touch()
+        runner.limits = Limits(urgent_stop=2)
+        try:
+            backup = runner.submit('backup', 'test')
+            await wait_for(lambda: 'save hold' in commands(live.dir))
+            stop = await runner.submit('stop', 'test', urgent=True).wait()
+            assert backup.state == 'cancelled'
+            assert stop.state == 'succeeded', stop.error
+            assert stop.result['killed'] is False  # A hold left active would make the stop hang
+            assert commands(live.dir) == ['save hold', 'save resume', 'save resume', 'stop']
+        finally:
+            if server.running:
+                await server.kill()
+
+    run(scenario())
+
+
+def test_a_refused_resume_is_sent_again_without_waiting_for_the_time_limit(live):
+    async def scenario():
+        runner, server = await live.make()
+        (live.dir / 'refuse-resume').touch()
+        try:
+            op = await asyncio.wait_for(runner.submit('backup', 'test').wait(), 5)
+            assert op.state == 'succeeded', op.error
+            assert commands(live.dir)[-2:] == ['save resume', 'save resume']
+            assert not server.saving
+        finally:
+            await server.kill()
+
+    run(scenario())
+
 
 def test_copy_world_stops_when_asked(tmp_path):
     server_dir = make_server_dir(tmp_path / 'server')

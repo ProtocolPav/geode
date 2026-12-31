@@ -2,6 +2,7 @@ import asyncio.subprocess
 import asyncio
 import os
 import platform
+import re
 import signal
 import time
 from datetime import datetime
@@ -62,9 +63,12 @@ class BedrockServer:
         """
         Send a Minecraft command to the server.
 
+        The server reads one command per line, so line breaks in the command become spaces.
+
         :param command: The command to send
         :param sleep: (Optional) The number of seconds to sleep after the command is sent
         """
+        command = re.sub(r'[\r\n]+', ' ', command)
         logger.debug(f'{Colors.GREY}Running Command {Colors.BLUE}{command}{Colors.END}')
         self.__process.stdin.write(f'{command}\n'.encode())
         await self.__process.stdin.drain()
